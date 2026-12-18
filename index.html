@@ -483,6 +483,7 @@
                         <button id="btnJoinOnlineRoom" type="button" class="w-full bg-blue-600 hover:bg-blue-700 text-white rounded-lg py-2 font-bold">参加する</button>
                     </section>
                 </div>
+                <div id="onlineActionStatus" class="hidden rounded-lg border p-3 mt-3 text-sm font-bold whitespace-pre-wrap break-words" aria-live="polite"></div>
                 <section id="onlineRoomPanel" class="hidden border border-indigo-200 bg-indigo-50 rounded-lg p-3 mt-4">
                     <div class="flex items-center justify-between gap-2">
                         <div class="font-bold text-gray-900">ルームコード</div>
@@ -14473,8 +14474,15 @@
         }
 
         function onlineCleanForDatabase(value, ancestors = new WeakSet()) {
-            if (typeof value === 'undefined' || typeof value === 'function') return undefined;
+            // Realtime Database rejects undefined / functions / symbols /
+            // BigInt / NaN / Infinity anywhere in a written value, and keys
+            // containing . $ # [ ] / or control characters. Strip or
+            // neutralize all of them so a stray field in team data can never
+            // make the whole room write fail.
+            if (typeof value === 'undefined' || typeof value === 'function'
+                || typeof value === 'symbol' || typeof value === 'bigint') return undefined;
             if (typeof value === 'number' && !Number.isFinite(value)) return null;
+            if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : null;
             if (value === null || typeof value !== 'object') return value;
             // Drop only true circular references. Shared move/species objects are
             // cloned at each path so both players retain complete team data.
@@ -14489,8 +14497,11 @@
             } else {
                 result = {};
                 for (const [key, child] of Object.entries(value)) {
+                    if (key === '__proto__') continue;
                     const clean = onlineCleanForDatabase(child, ancestors);
-                    if (clean !== undefined) result[key] = clean;
+                    if (clean === undefined) continue;
+                    const safeKey = key.replace(/[.$#[\]\/\u0000-\u001F\u007F]/g, '_') || '_';
+                    result[safeKey] = clean;
                 }
             }
             ancestors.delete(value);
@@ -14928,6 +14939,72 @@
 
         function onlineSetRoomStatus(message) {
             onlineSetText('onlineRoomStatus', message);
+        }
+
+        // Progress / error line that is always visible in the online modal.
+        // onlineRoomStatus lives inside the hidden room panel, so messages
+        // shown before a room exists (creating / joining / failing) were
+        // invisible and only alert() reported errors; when the dialog was
+        // suppressed the buttons looked completely unresponsive.
+        function onlineShowActionStatus(message, isError = false) {
+            const el = document.getElementById('onlineActionStatus');
+            if (!el) return;
+            el.textContent = String(message ?? '');
+            el.className = 'rounded-lg border p-3 mt-3 text-sm font-bold whitespace-pre-wrap break-words '
+                + (isError
+                    ? 'border-red-300 bg-red-50 text-red-800'
+                    : 'border-indigo-200 bg-indigo-50 text-indigo-900');
+            el.classList.toggle('hidden', !message);
+        }
+
+        function onlineDescribeError(error, fallback) {
+            const code = String(error?.code || '');
+            const message = String(error?.message || error || fallback || '不明なエラー');
+            let hint = '';
+            if (/permission[_-]?denied/i.test(`${code} ${message}`)) {
+                hint = '\nRealtime Databaseのルールで書き込み／読み取りが拒否されています。Firebaseコンソールの「Realtime Database → ルール」で、認証済みユーザーが rooms 以下を読み書きできる設定になっているか確認してください（接続確認は匿名ログインの成功だけを示し、DBルールの許可は含みません）。';
+            } else if (/invalid data|contains undefined|was an invalid|path.*invalid/i.test(message)) {
+                hint = '\n送信データにFirebaseが受け付けない値が含まれていました。ページを再読み込みして、もう一度お試しください。';
+            } else if (/network|offline|disconnected|unavailable/i.test(`${code} ${message}`)) {
+                hint = '\n通信状態と、Firebase設定の databaseURL が正しいRealtime Databaseを指しているか確認してください。';
+            }
+            return `${fallback ? `${fallback}\n` : ''}${code ? `[${code}] ` : ''}${message}${hint}`;
+        }
+
+        // RTDB write/read promises only settle when the server acknowledges
+        // them; with a wrong databaseURL or no connection they can stay
+        // pending forever, which looked like a dead button. Bound every
+        // room create/join step so failure is always reported. The
+        // underlying operation is not cancelled by the timeout.
+        function onlineWithTimeout(promise, ms, label) {
+            let timer = null;
+            const timeout = new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                    const error = new Error(`${label}が${Math.round(ms / 1000)}秒以内に完了しませんでした。Realtime DatabaseのURL・ルール・通信状態を確認してください。`);
+                    error.code = 'online/timeout';
+                    reject(error);
+                }, ms);
+            });
+            return Promise.race([Promise.resolve(promise), timeout])
+                .finally(() => { if (timer) clearTimeout(timer); });
+        }
+
+        function onlineSetRoomButtonsBusy(busy, busyLabel = '') {
+            for (const id of ['btnCreateOnlineRoom', 'btnJoinOnlineRoom']) {
+                const button = document.getElementById(id);
+                if (!button) continue;
+                if (busy) {
+                    if (!button.dataset.idleLabel) button.dataset.idleLabel = button.textContent;
+                    button.disabled = true;
+                    button.classList.add('opacity-60');
+                    if (busyLabel && id === (busyLabel === '参加中…' ? 'btnJoinOnlineRoom' : 'btnCreateOnlineRoom'))
+                        button.textContent = busyLabel;
+                } else {
+                    button.disabled = false;
+                    button.classList.remove('opacity-60');
+                    if (button.dataset.idleLabel) button.textContent = button.dataset.idleLabel;
+                }
+            }
         }
 
         function onlineStopLiveEventListener() {
@@ -15700,6 +15777,7 @@
                     console.error('Online room update failed:', error);
                     onlineDiag('room-listener:ERROR', error?.code ? `${error.code}: ${error.message}` : error.message);
                     onlineSetRoomStatus(error.message || 'ルーム情報を読み込めませんでした。');
+                    onlineShowActionStatus(onlineDescribeError(error, 'ルーム情報を読み込めませんでした。'), true);
                 });
             };
             const subscribe = (key, path) => {
@@ -15724,6 +15802,7 @@
                     if (session.role === 'guest') onlineSetGuestGimmickButtonsLocked(true);
                     enableControls(false);
                     onlineSetRoomStatus('通信が一時的に切れました。接続が戻ると自動で再同期します。');
+                    onlineShowActionStatus(onlineDescribeError(error, 'ルーム情報の受信に失敗しました。接続が戻ると自動で再同期します。'), true);
                 });
                 session.roomUnsubscribers.push(unsubscribe);
             };
@@ -16090,23 +16169,40 @@
 
         async function onlineCreateRoom() {
             if (ONLINE_SESSION) throw new Error('すでにオンラインルームに参加しています。先に退出してください。');
-            const firebase = await onlineGetFirebase();
+            onlineShowActionStatus('Firebaseに接続しています……');
+            const firebase = await onlineWithTimeout(onlineGetFirebase(), 20000, 'Firebaseへの接続');
+            onlineShowActionStatus('構築を確認しています……');
             const team = onlineGetFullLocalTeam();
             const code = onlineGenerateRoomCode();
-            const room = {
+            // Clean the whole payload (not just team/settings) so no
+            // undefined / NaN / invalid key anywhere can reject the write.
+            const room = onlineCleanForDatabase({
                 meta:{phase:'waiting', createdAt:Date.now(), version:1},
                 players:{host:{uid:firebase.auth.currentUser.uid,name:'ホスト',online:true,lastSeen:Date.now()}},
                 teams:{host:team},
-                settings:onlineCleanForDatabase(AppState.battleSettings || {difficulty:'normal',legendRule:'off',gimmickRule:'mega'}),
+                settings:AppState.battleSettings || {difficulty:'normal',legendRule:'off',gimmickRule:'mega'},
                 selections:{}, turns:{}, state:null
-            };
+            });
             const roomRef = firebase.ref(firebase.database, `rooms/${code}`);
-            await firebase.set(roomRef, room);
+            onlineShowActionStatus(`ルーム ${code} を作成しています……`);
+            const writePromise = firebase.set(roomRef, room);
+            try {
+                await onlineWithTimeout(writePromise, 15000, 'ルームの作成');
+            } catch (writeError) {
+                if (writeError?.code === 'online/timeout') {
+                    // The write may still land later; remove the orphaned
+                    // room so it does not linger without a host session.
+                    writePromise.then(() => firebase.remove(roomRef)).catch(() => {});
+                }
+                throw writeError;
+            }
             const hostPresenceRef = firebase.ref(firebase.database, `rooms/${code}/players/host`);
             try {
-                await firebase.onDisconnect(hostPresenceRef).update({online:false,disconnectedAt:Date.now()});
+                await onlineWithTimeout(
+                    firebase.onDisconnect(hostPresenceRef).update({online:false,disconnectedAt:Date.now()}),
+                    10000, '切断時の接続状態の登録');
             } catch (disconnectError) {
-                await firebase.remove(roomRef).catch(() => {});
+                await onlineWithTimeout(firebase.remove(roomRef), 5000, 'ルームの後片付け').catch(() => {});
                 throw new Error(`切断時の接続状態を登録できませんでした: ${disconnectError.message || disconnectError}`);
             }
             ONLINE_SESSION = {role:'host', code, roomUnsubscribe:null, localPhase:'waiting', snapshotVersion:0, lastSnapshotVersion:0, submittedTurn:-1, waitingForSnapshot:false, actionPending:false, networkConnected:null, syncRecovery:false, snapshotRecoveryPending:false, lastRecoveryToken:null};
@@ -16119,22 +16215,25 @@
             onlineSetText('onlineRoleLabel','ホスト');
             onlineSetText('onlineRoomCodeDisplay',code);
             onlineSetRoomStatus('ルームを作成しました。友だちにコードを共有してください。');
+            onlineShowActionStatus(`ルーム ${code} を作成しました。友だちにコードを共有してください。`);
         }
 
         async function onlineJoinRoom() {
             if (ONLINE_SESSION) throw new Error('すでにオンラインルームに参加しています。先に退出してください。');
-            const firebase = await onlineGetFirebase();
+            onlineShowActionStatus('Firebaseに接続しています……');
+            const firebase = await onlineWithTimeout(onlineGetFirebase(), 20000, 'Firebaseへの接続');
             const code = String(document.getElementById('onlineRoomCodeInput')?.value || '').toUpperCase().replace(/[^A-Z0-9]/g,'');
             if (!/^[A-HJ-NP-Z2-9]{8}$/.test(code)) throw new Error('8文字のルームコードを入力してください。');
             const uid = firebase.auth.currentUser.uid;
-            const [metaSnapshot, playersSnapshot, teamsSnapshot, settingsSnapshot, stateSnapshot, selectionsSnapshot] = await Promise.all([
+            onlineShowActionStatus(`ルーム ${code} を確認しています……`);
+            const [metaSnapshot, playersSnapshot, teamsSnapshot, settingsSnapshot, stateSnapshot, selectionsSnapshot] = await onlineWithTimeout(Promise.all([
                 firebase.get(firebase.ref(firebase.database, `rooms/${code}/meta`)),
                 firebase.get(firebase.ref(firebase.database, `rooms/${code}/players`)),
                 firebase.get(firebase.ref(firebase.database, `rooms/${code}/teams`)),
                 firebase.get(firebase.ref(firebase.database, `rooms/${code}/settings`)),
                 firebase.get(firebase.ref(firebase.database, `rooms/${code}/state`)),
                 firebase.get(firebase.ref(firebase.database, `rooms/${code}/selections`))
-            ]);
+            ]), 15000, 'ルーム情報の取得');
             const roomData = {
                 meta:metaSnapshot.val(), players:playersSnapshot.val() || {}, teams:teamsSnapshot.val() || {},
                 settings:settingsSnapshot.val() || {}, state:stateSnapshot.val(), selections:selectionsSnapshot.val() || {}
@@ -16160,11 +16259,30 @@
             if (phase !== 'battle' && rule === 'on' && team.filter(isRestrictedOrMythicalSlot).length > 2)
                 throw new Error('禁止伝説・幻は合計最大2体です。構築を変更してください。');
             const guestRef = firebase.ref(firebase.database, `rooms/${code}/players/guest`);
-            await firebase.onDisconnect(guestRef).update({online:false,disconnectedAt:Date.now()});
-            await firebase.update(guestRef, {uid,name:'ゲスト',online:true,lastSeen:Date.now()});
-            if (phase !== 'battle') {
-                AppState.battleSettings = roomSettings;
-                await firebase.set(firebase.ref(firebase.database, `rooms/${code}/teams/guest`), team);
+            onlineShowActionStatus(`ルーム ${code} に参加しています……`);
+            try {
+                await onlineWithTimeout(
+                    firebase.onDisconnect(guestRef).update({online:false,disconnectedAt:Date.now()}),
+                    10000, '切断時の接続状態の登録');
+                await onlineWithTimeout(
+                    firebase.update(guestRef, onlineCleanForDatabase({uid,name:'ゲスト',online:true,lastSeen:Date.now()})),
+                    10000, 'ゲスト情報の登録');
+                if (phase !== 'battle') {
+                    AppState.battleSettings = roomSettings;
+                    await onlineWithTimeout(
+                        firebase.set(firebase.ref(firebase.database, `rooms/${code}/teams/guest`),
+                            onlineCleanForDatabase(team)),
+                        15000, '構築の送信');
+                }
+            } catch (joinWriteError) {
+                // Do not leave a half-joined guest node behind: it would
+                // block the next attempt (and other guests) even though
+                // this join failed. Mid-battle rejoin keeps its node so
+                // the same browser can reconnect again.
+                if (phase !== 'battle') {
+                    await onlineWithTimeout(firebase.remove(guestRef), 5000, '参加情報の後片付け').catch(() => {});
+                }
+                throw joinWriteError;
             }
             ONLINE_SESSION = {
                 role:'guest', code, roomUnsubscribe:null, localPhase:phase,
@@ -16186,6 +16304,7 @@
             onlineSetText('onlineRoleLabel','ゲスト');
             onlineSetText('onlineRoomCodeDisplay',code);
             onlineSetRoomStatus(phase === 'battle' ? '対戦中のルームに再接続しました。' : 'ルームに参加しました。ホストが構築を確認しています。');
+            onlineShowActionStatus(phase === 'battle' ? `ルーム ${code} に再接続しました。` : `ルーム ${code} に参加しました。ホストが構築を確認しています。`);
         }
 
         async function onlineLeaveRoom() {
@@ -16246,20 +16365,36 @@
                     if (!parsed.apiKey || !parsed.projectId || !parsed.databaseURL || !parsed.appId) throw new Error('apiKey / projectId / databaseURL / appId を確認してください。');
                     localStorage.setItem(ONLINE_CONFIG_KEY, JSON.stringify(parsed));
                     ONLINE_FIREBASE = null;
-                    await onlineGetFirebase();
-                    if (status) status.textContent = '接続成功・匿名ログイン済み';
+                    onlineShowActionStatus('Firebaseに接続しています……');
+                    await onlineWithTimeout(onlineGetFirebase(), 20000, 'Firebaseへの接続');
+                    // This only proves anonymous auth works; whether the
+                    // Realtime Database rules allow room reads/writes is
+                    // known only when a room is actually created/joined.
+                    if (status) status.textContent = '接続成功・匿名ログイン済み（DBルールの許可はルーム作成時に確認されます）';
+                    onlineShowActionStatus('接続成功・匿名ログイン済み。ルームを作成または参加してください（DBルールの許可はその時点で確認されます）。');
                 } catch (error) {
                     console.error(error);
                     if (status) status.textContent = error.message || '接続できませんでした。';
+                    onlineShowActionStatus(onlineDescribeError(error, 'Firebaseに接続できませんでした。'), true);
                 }
             });
             document.getElementById('btnCreateOnlineRoom')?.addEventListener('click', async () => {
+                onlineSetRoomButtonsBusy(true, '作成中…');
+                onlineShowActionStatus('ルームを作成しています……');
                 try { await onlineCreateRoom(); }
-                catch (error) { console.error(error); alert(error.message || 'ルームを作成できませんでした。'); }
+                catch (error) {
+                    console.error(error);
+                    onlineShowActionStatus(onlineDescribeError(error, 'ルームを作成できませんでした。'), true);
+                } finally { onlineSetRoomButtonsBusy(false); }
             });
             document.getElementById('btnJoinOnlineRoom')?.addEventListener('click', async () => {
+                onlineSetRoomButtonsBusy(true, '参加中…');
+                onlineShowActionStatus('ルームに参加しています……');
                 try { await onlineJoinRoom(); }
-                catch (error) { console.error(error); alert(error.message || 'ルームに参加できませんでした。ルームコードとFirebaseルールを確認してください。'); }
+                catch (error) {
+                    console.error(error);
+                    onlineShowActionStatus(onlineDescribeError(error, 'ルームに参加できませんでした。ルームコードとFirebaseルールを確認してください。'), true);
+                } finally { onlineSetRoomButtonsBusy(false); }
             });
             document.getElementById('btnCopyOnlineCode')?.addEventListener('click', async () => {
                 try { await navigator.clipboard.writeText(ONLINE_SESSION?.code || ''); onlineSetRoomStatus('ルームコードをコピーしました。'); }
