@@ -5421,22 +5421,44 @@
             return value;
         }
 
+        // The swap partner is referenced by a plain string key, never by
+        // object reference: a mutual object reference is circular and
+        // breaks JSON serialization of checkpoints / online snapshots,
+        // which surfaced as a move-processing error for Speed Swap.
+        function speedSwapKey(pokemon) {
+            if (!pokemon._speedSwapKey) {
+                pokemon._speedSwapKey = `ss-${Date.now().toString(36)}-${Math.floor(Math.random()*1e9).toString(36)}`;
+            }
+            return pokemon._speedSwapKey;
+        }
+
+        function findSpeedSwapPartner(pokemon) {
+            const key = pokemon?._speedSwapPartnerKey;
+            if (!key) return null;
+            for (const team of [AppState.team || [], AppState.enemyTeam || []]) {
+                const found = team.find(member => member && member !== pokemon && member._speedSwapKey === key);
+                if (found) return found;
+            }
+            return null;
+        }
+
         function clearSpeedSwapForPokemon(pokemon) {
             if (!pokemon) return;
-            const partner = pokemon._speedSwapPartner || null;
+            const partner = findSpeedSwapPartner(pokemon);
             for (const member of [pokemon, partner]) {
                 if (!member) continue;
                 if (Number.isFinite(member._speedSwapOriginalSpeed) && member.stats) {
                     member.stats.speed = member._speedSwapOriginalSpeed;
                 }
                 delete member._speedSwapOriginalSpeed;
-                delete member._speedSwapPartner;
+                delete member._speedSwapPartnerKey;
             }
         }
 
         function swapPokemonSpeedStats(user, target) {
             if (!user || !target || !user.stats || !target.stats) return false;
-            const samePair = user._speedSwapPartner === target && target._speedSwapPartner === user;
+            const samePair = user._speedSwapPartnerKey === speedSwapKey(target)
+                && target._speedSwapPartnerKey === speedSwapKey(user);
             if (!samePair) {
                 clearSpeedSwapForPokemon(user);
                 clearSpeedSwapForPokemon(target);
@@ -5446,8 +5468,8 @@
             if (!samePair) {
                 user._speedSwapOriginalSpeed = userSpeed;
                 target._speedSwapOriginalSpeed = targetSpeed;
-                user._speedSwapPartner = target;
-                target._speedSwapPartner = user;
+                user._speedSwapPartnerKey = speedSwapKey(target);
+                target._speedSwapPartnerKey = speedSwapKey(user);
             }
             user.stats.speed = targetSpeed;
             target.stats.speed = userSpeed;
