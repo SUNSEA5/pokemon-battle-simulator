@@ -4966,6 +4966,55 @@
             return (Number(value) - lower) > 0.5 ? lower + 1 : lower;
         }
 
+        // Main-series damage rounding ("pokeRound"): fractions of exactly
+        // 0.5 round down, anything above rounds up. Damage modifiers are
+        // applied one at a time in main-series order, rounding after each.
+        function pokeRound(value) { return roundHalfDown(value); }
+
+        // Base damage at level 50 with the main-series inner floors:
+        // floor(floor(floor(22 * Power * Atk / Def) / 50) + 2)
+        function mainSeriesBaseDamage(power, atkStat, defStat) {
+            const inner = Math.floor(22 * power * Math.max(1, atkStat) / Math.max(1, defStat));
+            return Math.floor(inner / 50) + 2;
+        }
+
+        // Apply damage modifiers in main-series order. `stages` entries are
+        // either a multiplier (pokeRound after applying) or {random: 85..100}
+        // for the damage roll (multiply by the integer, divide by 100, floor).
+        function applyStagedDamageModifiers(baseDamage, stages) {
+            let damage = baseDamage;
+            for (const stage of stages) {
+                if (stage == null) continue;
+                if (typeof stage === 'object') {
+                    damage = Math.floor(damage * stage.random / 100);
+                } else if (stage !== 1) {
+                    damage = pokeRound(damage * stage);
+                }
+            }
+            return damage;
+        }
+
+        // Weather damage modifier (rain/sun boosting or weakening Water/Fire
+        // moves). This is a damage-stage modifier in the main series, not a
+        // base-power change, so it is applied after the base damage.
+        function weatherDamageMultiplier(attacker, defender, move) {
+            if (!move || !(move.power > 0)) return 1;
+            const w = (typeof getEffectiveWeatherForBattle === 'function')
+                ? getEffectiveWeatherForBattle() : AppState.battle.weather?.type;
+            const attackerIgnored = normalizeBattleItemId(attacker?.item) === 'utility-umbrella';
+            const defenderIgnored = normalizeBattleItemId(defender?.item) === 'utility-umbrella';
+            if (attackerIgnored) return 1;
+            if (w === 'rain') {
+                if (move.type === 'water') return 1.5;
+                if (move.type === 'fire' && !defenderIgnored) return 0.5;
+            }
+            if (w === 'sun') {
+                if (move.type === 'fire') return 1.5;
+                if (move.type === 'water' && !defenderIgnored) return 0.5;
+            }
+            return 1;
+        }
+
         function initBattlePokemonState(pokemon) {
             if (!pokemon.statStages) pokemon.statStages = {hp:0,attack:0,defense:0,'special-attack':0,'special-defense':0,speed:0};
             if (!pokemon.status) pokemon.status = null;
@@ -5271,9 +5320,10 @@
             if (stat === 'special-defense' && itemId === 'assault-vest') value *= 1.5;
             if (stat === 'speed' && itemId === 'iron-ball') value *= 0.5;
             if ((stat === 'defense' || stat === 'special-defense') && itemId === 'eviolite') value *= 1.5;
-            const abilityId = normalizeBattleAbilityId(pokemon.ability);
-            if (stat === 'attack' && pokemon.status?.condition === 'burn' && abilityId !== 'guts') value *= 0.5;
-            // Guts' boost is applied once in abilityMovePowerMultiplier.
+            // Burn halves physical damage at the damage-modifier stage (see
+            // the core damage calculation), as in the main series; it does
+            // not cut the Attack stat itself. Guts' boost is applied once
+            // in abilityMovePowerMultiplier.
             return value;
         }
 
@@ -5403,7 +5453,7 @@
                 if (hurtSelf) {
                     const atk = getBattleStat(pokemon, 'attack');
                     const def = getBattleStat(pokemon, 'defense');
-                    const selfDamage = Math.max(1, Math.floor((((2 * 50 / 5) + 2) * 40 * (atk / Math.max(1, def))) / 50) + 2);
+                    const selfDamage = Math.max(1, mainSeriesBaseDamage(40, atk, def));
                     pokemon.currentHp = Math.max(0, pokemon.currentHp - selfDamage);
                     return { canAct:false, message:`${pokemon.name} は こんらんして 自分を こうげきした！ (${selfDamage}ダメージ)` };
                 }
@@ -6269,10 +6319,10 @@
             }
             if (!(move.power > 0) || move.damage_class === 'status') return 0;
             const type = getDisplayMoveType(attacker, move);
-            let mult = getTypeMultiplier(type, target);
-            if (typeof specialTypeMultiplierFactor === 'function') {
-                mult *= specialTypeMultiplierFactor(move, target);
-            }
+            // Pure type effectiveness; defensive-ability modifiers are
+            // estimated separately in abilityMult below, mirroring the
+            // staged core calculation.
+            let mult = getPureTypeEffectiveness(type, target, attacker, move);
             if (mult <= 0) return 0;
             const ability = target.ability;
             const ignoresGroundImmunity = target.item === 'iron-ball';
@@ -6289,7 +6339,7 @@
             if (ability === 'multiscale' && target.currentHp >= target.maxHp) abilityMult *= 0.5;
             if (ability === 'shadow-shield' && target.currentHp >= target.maxHp) abilityMult *= 0.5;
             if (mult > 1 && ['filter','solid-rock','prism-armor'].includes(ability)) abilityMult *= 0.75;
-            if (ability === 'fluffy' && move.damage_class === 'physical' && move.contact) abilityMult *= 2;
+            if (ability === 'fluffy' && move.contact) abilityMult *= 0.5;
             if (ability === 'fluffy' && type === 'fire') abilityMult *= 2;
             const atkKey = move.damage_class === 'special' ? 'special-attack' : 'attack';
             const defKey = (move.damage_class === 'special'
@@ -6300,22 +6350,39 @@
                 ? getBattleStat(attacker, atkKey)
                 : getMoveAttackStatForDamage(attacker, target, move, false));
             const def = Math.max(1, getBattleStat(target, defKey));
-            let itemMult = 1;
+            const itemMults = [];
             const heldItemId = normalizeBattleItemId(attacker.item);
-            if (heldItemId === 'life-orb') itemMult *= 1.3;
-            if (heldItemId === 'silk-scarf' && type === 'normal') itemMult *= 1.2;
-            // Choice items and burn are already reflected by getBattleStat().
-            if (attacker.item === 'expert-belt' && mult > 1) itemMult *= 1.2;
-            if (attacker.item === 'muscle-band' && move.damage_class === 'physical') itemMult *= 1.1;
-            if (attacker.item === 'wise-glasses' && move.damage_class === 'special') itemMult *= 1.1;
-            if (attacker.ability === 'neuroforce' && mult > 1) itemMult *= 1.25;
+            if (heldItemId === 'life-orb') itemMults.push(1.3);
+            if (heldItemId === 'silk-scarf' && type === 'normal') itemMults.push(1.2);
+            // Choice items are already reflected by getBattleStat(); burn is
+            // a damage-stage modifier applied in the staged chain below.
+            if (attacker.item === 'expert-belt' && mult > 1) itemMults.push(1.2);
+            if (attacker.item === 'muscle-band' && move.damage_class === 'physical') itemMults.push(1.1);
+            if (attacker.item === 'wise-glasses' && move.damage_class === 'special') itemMults.push(1.1);
+            if (attacker.ability === 'neuroforce' && mult > 1) itemMults.push(1.25);
+            const burnMult = (move.damage_class === 'physical'
+                && attacker.status?.condition === 'burn'
+                && normalizeBattleAbilityId(attacker.ability) !== 'guts'
+                && String(move.nameEn || '').toLowerCase() !== 'facade') ? 0.5 : 1;
             const resolvedMovePower = (typeof getVariableMoveBasePower === 'function')
                 ? getVariableMoveBasePower(attacker, target, move) : null;
             const basePower = resolvedMovePower != null ? resolvedMovePower : Number(move.power) || 0;
             const heavySlamMinimizeMultiplier = move.nameEn === 'heavy-slam' && target._minimized ? 2 : 1;
             const estimatedPower = basePower * heavySlamMinimizeMultiplier * (move.nameEn === 'knock-off'
                 && canKnockOffItemFromPokemon(target, attacker, target.item) ? 1.5 : 1);
-            let damage = Math.floor((((22 * estimatedPower * (atk / def)) / 50) + 2) * getStabMultiplier(attacker, type) * mult * itemMult * abilityMult * 0.925);
+            // Same staged calculation as the core engine, using a mid-range
+            // damage roll (92) instead of the old flat 0.925 factor.
+            let damage = applyStagedDamageModifiers(
+                mainSeriesBaseDamage(estimatedPower, atk, def),
+                [
+                    weatherDamageMultiplier(attacker, target, {...move, type}),
+                    { random: 92 },
+                    getStabMultiplier(attacker, type),
+                    mult,
+                    burnMult,
+                    abilityMult,
+                    ...itemMults
+                ]);
             if (Number.isFinite(move.accuracy) && move.accuracy > 0) damage *= Math.max(0.1, move.accuracy / 100);
             if (AppState.battle.reflectTurns?.player > 0 && target === AppState.team?.[AppState.battle.playerActiveIdx] && move.damage_class === 'physical') damage *= 0.67;
             if (AppState.battle.lightScreenTurns?.player > 0 && target === AppState.team?.[AppState.battle.playerActiveIdx] && move.damage_class === 'special') damage *= 0.67;
@@ -8499,7 +8566,15 @@
 
             // Pass attacker and move so Mold Breaker, Scrappy / Mind's Eye,
             // Fluffy and Ice Scales are reflected in the damage multiplier.
+            // getTypeMultiplier folds defensive-ability damage modifiers
+            // (Filter, Multiscale, Fluffy, ...) into its result; separate
+            // them from pure type effectiveness so super-effective checks
+            // (Expert Belt, Neuroforce, Weakness Policy) and the staged
+            // damage order match the main series.
             const typeMult = getTypeMultiplier(move.type, defender, attacker, move);
+            const pureTypeMultForDamage = getPureTypeEffectiveness(move.type, defender, attacker, move);
+            const defensiveAbilityMult = pureTypeMultForDamage > 0
+                ? typeMult / pureTypeMultForDamage : 1;
             const stab = getStabMultiplier(attacker, move.type);
             if (typeMult === 0 && move.power > 0) {
                 attacker._lastMoveResolution.immune = true;
@@ -8511,18 +8586,20 @@
             attacker._lastMoveResolution.hit = true;
             if (move.power > 0) attacker._lifeOrbHitSerial = (Number(attacker._lifeOrbHitSerial) || 0) + 1;
 
-            let itemMult = 1.0;
+            // "Other" damage modifiers, applied one at a time (pokeRound
+            // after each) at the end of the staged calculation.
+            const otherDamageMults = [];
             // During Fling the held item is removed before damage is calculated,
             // but power-boosting effects of that item (e.g. Life Orb / Expert Belt)
             // are remembered in _flingHeldItemId and still apply to the thrown move.
             const attackerHeldItemId = normalizeBattleItemId(attacker._flingHeldItemId || attacker.item);
-            if(attackerHeldItemId === 'expert-belt' && typeMult > 1) itemMult *= 1.2;
-            if(attackerHeldItemId === 'silk-scarf' && String(move.type || '').toLowerCase() === 'normal' && move.power > 0) itemMult *= 1.2;
-            if(attackerHeldItemId === 'life-orb' && move.power > 0) itemMult *= 1.3;
-            if(attackerHeldItemId === 'muscle-band' && move.damage_class === 'physical') itemMult *= 1.1;
-            if(attackerHeldItemId === 'wise-glasses' && move.damage_class === 'special') itemMult *= 1.1;
-            if(['black-glasses','dread-plate'].includes(attackerHeldItemId) && String(move.type || '').toLowerCase() === 'dark') itemMult *= 1.2;
-            if(attacker.ability === 'neuroforce' && typeMult > 1) itemMult *= 1.25;
+            if(attackerHeldItemId === 'expert-belt' && pureTypeMultForDamage > 1) otherDamageMults.push(1.2);
+            if(attackerHeldItemId === 'silk-scarf' && String(move.type || '').toLowerCase() === 'normal' && move.power > 0) otherDamageMults.push(1.2);
+            if(attackerHeldItemId === 'life-orb' && move.power > 0) otherDamageMults.push(1.3);
+            if(attackerHeldItemId === 'muscle-band' && move.damage_class === 'physical') otherDamageMults.push(1.1);
+            if(attackerHeldItemId === 'wise-glasses' && move.damage_class === 'special') otherDamageMults.push(1.1);
+            if(['black-glasses','dread-plate'].includes(attackerHeldItemId) && String(move.type || '').toLowerCase() === 'dark') otherDamageMults.push(1.2);
+            if(attacker.ability === 'neuroforce' && pureTypeMultForDamage > 1) otherDamageMults.push(1.25);
 
             let damage = 0;
             let damageToPokemon = 0;
@@ -8531,11 +8608,16 @@
             const knockOffPowerMultiplier = move.nameEn === 'knock-off'
                 && canKnockOffItemFromPokemon(defender, attacker, defender.item) ? 1.5 : 1;
             if (move.power > 0) {
-                const randomMult = (Math.floor(Math.random() * 16) + 85) / 100;
-                // Burn is already represented in getBattleStat / Attack modifiers.
-                // Applying it again here would quarter the damage of a burned attacker.
-                const burnMultiplier = 1;
-                const critMult = AppState._criticalHit ? 1.5 : 1;
+                const damageRoll = Math.floor(Math.random() * 16) + 85;
+                // Burn halves physical damage here (main-series modifier
+                // stage), except with Guts or Facade.
+                const burnMultiplier = (move.damage_class === 'physical'
+                    && attacker.status?.condition === 'burn'
+                    && normalizeBattleAbilityId(attacker.ability) !== 'guts'
+                    && String(move.nameEn || '').toLowerCase() !== 'facade') ? 0.5 : 1;
+                // Sniper raises critical-hit damage to 2.25x in total.
+                const critMult = AppState._criticalHit
+                    ? (normalizeBattleAbilityId(attacker.ability) === 'sniper' ? 2.25 : 1.5) : 1;
                 const wallMultFinal = AppState._wallMultiplier || 1;
                 if (AppState._criticalHit) {
                     atkStat = getMoveAttackStatForDamage(attacker, defender, move, true);
@@ -8543,8 +8625,24 @@
                 }
                 const heavySlamMinimizeMultiplier = move.nameEn === 'heavy-slam' && defender._minimized ? 2 : 1;
                 const effectiveBasePower = move.power * knockOffPowerMultiplier * heavySlamMinimizeMultiplier;
-                damage = Math.floor((((2 * 50 / 5) + 2) * effectiveBasePower * (atkStat / Math.max(1, defStat))) / 50) + 2;
-                damage = Math.max(1, Math.floor(damage * stab * typeMult * itemMult * randomMult * burnMultiplier * critMult * wallMultFinal));
+                // Main-series order: base -> weather -> critical -> random
+                // roll -> STAB -> type effectiveness -> burn -> other
+                // modifiers (screens, defensive abilities, items), with
+                // pokeRound after each modifier.
+                damage = applyStagedDamageModifiers(
+                    mainSeriesBaseDamage(effectiveBasePower, atkStat, defStat),
+                    [
+                        weatherDamageMultiplier(attacker, defender, move),
+                        critMult,
+                        { random: damageRoll },
+                        stab,
+                        pureTypeMultForDamage,
+                        burnMultiplier,
+                        wallMultFinal,
+                        defensiveAbilityMult,
+                        ...otherDamageMults
+                    ]);
+                damage = Math.max(1, damage);
 
                 substituteBlocksDamage = defender.substituteHp > 0 && !moveBypassesSubstitute(attacker, move);
                 const wasFullHp = defender.currentHp === defender.maxHp;
@@ -8587,7 +8685,7 @@
                     logMsg(`${defender.name} の ふうせんが われた！`);
                     await sleep(450);
                 }
-                if(!substituteBlocksDamage && defender.item === 'weakness-policy' && typeMult > 1 && damageToPokemon > 0) {
+                if(!substituteBlocksDamage && defender.item === 'weakness-policy' && pureTypeMultForDamage > 1 && damageToPokemon > 0) {
                     changeStatStage(defender, 'attack', 2); changeStatStage(defender, 'special-attack', 2);
                     defender.item = 'none';
                     logMsg(`${defender.name} の じゃくてんほけんが はつどうした！`);
@@ -9202,7 +9300,7 @@
                 if (hurtSelf) {
                     const atk = getBattleStat(pokemon, 'attack');
                     const def = getBattleStat(pokemon, 'defense');
-                    const selfDamage = Math.max(1, Math.floor((((2 * 50 / 5) + 2) * 40 * (atk / Math.max(1, def))) / 50) + 2);
+                    const selfDamage = Math.max(1, mainSeriesBaseDamage(40, atk, def));
                     pokemon.currentHp = Math.max(0, pokemon.currentHp - selfDamage);
                     return { canAct:false, message:`${pokemon.name} は こんらんして 自分を こうげきした！ (${selfDamage}ダメージ)` };
                 }
@@ -9590,9 +9688,10 @@
             if (move.power > 0) {
                 const w = getEffectiveWeatherForBattle();
                 const attackerWeatherIgnored = normalizeBattleItemId(attacker.item) === 'utility-umbrella';
-                const defenderWeatherIgnored = normalizeBattleItemId(defender.item) === 'utility-umbrella';
-                if (!attackerWeatherIgnored && w === 'rain') { if (move.type === 'water') scale *= 1.5; if (move.type === 'fire' && !defenderWeatherIgnored) scale *= 0.5; }
-                if (!attackerWeatherIgnored && w === 'sun') { if (move.type === 'fire') scale *= 1.5; if (move.type === 'water' && !defenderWeatherIgnored) scale *= 0.5; }
+                // Rain/sun Fire/Water modifiers are damage-stage modifiers
+                // (weatherDamageMultiplier in the core calculation), not
+                // base-power changes. Solar Beam/Blade halving in bad
+                // weather is a base-power change and stays here.
                 if (!attackerWeatherIgnored && ['rain','sandstorm','snow'].includes(w) && ['solar-beam','solar-blade'].includes(move.nameEn)) scale *= 0.5;
                 const t = AppState.battle.terrain?.type;
                 if (t === 'grassy' && isGrounded(attacker) && move.type === 'grass') scale *= 1.3;
@@ -9777,7 +9876,7 @@
             if ((role === 'attacker' && stage < 0) || (role === 'defender' && stage > 0)) {
                 value /= stageMultiplier(stage);
             }
-            return value;
+            return Math.max(1, Math.floor(value));
         }
 
         function setTrickRoom() {
@@ -9883,7 +9982,7 @@
                 if (Math.random() < 1/3) {
                     const atk = getBattleStat(pokemon, 'attack');
                     const def = getBattleStat(pokemon, 'defense');
-                    const selfDamage = Math.max(1, Math.floor((((2 * 50 / 5) + 2) * 40 * (atk / Math.max(1, def))) / 50) + 2);
+                    const selfDamage = Math.max(1, mainSeriesBaseDamage(40, atk, def));
                     pokemon.currentHp = Math.max(0, pokemon.currentHp - selfDamage);
                     pokemon.confusionTurns -= 1;
                     if (pokemon.confusionTurns <= 0) pokemon.confusionTurns = 0;
@@ -10281,7 +10380,7 @@
         const status = move.damage_class === 'status';
         if (status) return 1;
         if (a === 'tinted-lens' && defender) {
-            const mult = getTypeMultiplier(t, defender);
+            const mult = getPureTypeEffectiveness(t, defender, attacker, move);
             if (mult === 0.5) m *= 2;
             if (mult <= 0.25 && mult > 0) m *= 2;
         }
@@ -10781,7 +10880,7 @@
         // Weight is measured in kg; Heavy Metal / Light Metal / Float Stone and
         // Autotomize are applied before ability-based power modifiers.
         let powerMul = abilityMovePowerMultiplier(attacker, defender, cloned, cloned.type);
-        if (attacker.ability === 'sniper' && AppState._criticalHit) powerMul *= 1.5;
+        // Sniper's boost is applied in the critical-hit damage stage.
         if (attacker._charged && cloned.type === 'electric') { powerMul *= 2; attacker._charged=false; }
         if (attacker.ability === 'long-reach') cloned.contact = false;
         if (attacker.ability === 'wind-power' && cloned.type === 'electric' && attacker._charged) powerMul *= 2;
@@ -17282,6 +17381,20 @@
             return value;
         };
 
+        // Battle stats are integers in the main series. All stat-stage,
+        // item, ability, weather and field multipliers from the wrapper
+        // layers above are combined, then floored once here (the outermost
+        // layer), so damage, Speed order and AI estimates all see the same
+        // integer stat. Approximation: the main series floors after the
+        // stat stage and pokeRounds some later modifiers individually;
+        // combining first can differ by at most 1 point.
+        const _getBattleStatBeforeIntegerFloor = getBattleStat;
+        getBattleStat = function(pokemon, stat) {
+            const value = _getBattleStatBeforeIntegerFloor(pokemon, stat);
+            if (!Number.isFinite(value)) return value;
+            return Math.max(1, Math.floor(value));
+        };
+
         function getAttackModifierMultiplierForMoveUser(pokemon) {
             if (!pokemon) return 1;
             const previousDamageContext = AppState._damageContext;
@@ -17319,7 +17432,7 @@
                 }
                 const defenseModifier = defenseWithoutStages / Math.max(1, Number(attacker?.stats?.defense) || 1);
                 const defenseValue = (Number(attacker?.stats?.defense) || 1) * stageMultiplier(defenseStage) * defenseModifier;
-                return Math.max(1, defenseValue * attackModifier);
+                return Math.max(1, Math.floor(defenseValue * attackModifier));
             }
             if (name === 'foul-play') {
                 let targetAttackStage = Number(defender?.statStages?.attack) || 0;
@@ -17328,7 +17441,7 @@
                     && !isAbilitySuppressed(attacker, defender) && !isDisabledByNeutralizingGas(attacker);
                 if (attackerUnaware) targetAttackStage = 0;
                 const targetAttack = (Number(defender?.stats?.attack) || 1) * stageMultiplier(targetAttackStage);
-                return Math.max(1, targetAttack * attackModifier);
+                return Math.max(1, Math.floor(targetAttack * attackModifier));
             }
             return critical ? getCritStat(attacker, 'attack', 'attacker') : getBattleStat(attacker, 'attack');
         }
