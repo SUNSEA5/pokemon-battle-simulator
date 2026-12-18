@@ -14962,7 +14962,7 @@
             const message = String(error?.message || error || fallback || '不明なエラー');
             let hint = '';
             if (/permission[_-]?denied/i.test(`${code} ${message}`)) {
-                hint = '\nRealtime Databaseのルールで書き込み／読み取りが拒否されています。Firebaseコンソールの「Realtime Database → ルール」で、認証済みユーザーが rooms 以下を読み書きできる設定になっているか確認してください（接続確認は匿名ログインの成功だけを示し、DBルールの許可は含みません）。';
+                hint = '\nRealtime Databaseのルールで書き込み／読み取りが拒否されています。Firebaseコンソールの「Realtime Database → ルール」が、ホスト／ゲスト本人のみ読み書きできる想定のルール（players/host・players/guest の自己更新を含む）になっているか確認してください（接続確認は匿名ログインの成功だけを示し、DBルールの許可は含みません）。';
             } else if (/invalid data|contains undefined|was an invalid|path.*invalid/i.test(message)) {
                 hint = '\n送信データにFirebaseが受け付けない値が含まれていました。ページを再読み込みして、もう一度お試しください。';
             } else if (/network|offline|disconnected|unavailable/i.test(`${code} ${message}`)) {
@@ -15712,7 +15712,8 @@
                 return;
             }
 
-            if (isHost && room.teams?.host && room.teams?.guest && room.meta?.phase === 'waiting') {
+            if (isHost && room.teams?.host && room.teams?.guest && room.meta?.phase === 'waiting'
+                && room.players?.guest?.online !== false) {
                 const firebase = await onlineGetFirebase();
                 await firebase.update(firebase.ref(firebase.database, onlineRoomPath('meta')), {phase:'preview'});
                 return;
@@ -16197,13 +16198,18 @@
                 throw writeError;
             }
             const hostPresenceRef = firebase.ref(firebase.database, `rooms/${code}/players/host`);
+            // Presence is best-effort: the room itself was created under the
+            // room-level rule, but updating players/host needs its own
+            // self-update rule. If that rule is missing, keep the room and
+            // warn instead of deleting a successfully created room.
+            let presenceWarning = '';
             try {
                 await onlineWithTimeout(
                     firebase.onDisconnect(hostPresenceRef).update({online:false,disconnectedAt:Date.now()}),
                     10000, '切断時の接続状態の登録');
             } catch (disconnectError) {
-                await onlineWithTimeout(firebase.remove(roomRef), 5000, 'ルームの後片付け').catch(() => {});
-                throw new Error(`切断時の接続状態を登録できませんでした: ${disconnectError.message || disconnectError}`);
+                presenceWarning = `（切断検知の登録に失敗しました: ${disconnectError.message || disconnectError}）`;
+                onlineDiag('room-created:presence-ERROR', disconnectError?.message || disconnectError);
             }
             ONLINE_SESSION = {role:'host', code, roomUnsubscribe:null, localPhase:'waiting', snapshotVersion:0, lastSnapshotVersion:0, submittedTurn:-1, waitingForSnapshot:false, actionPending:false, networkConnected:null, syncRecovery:false, snapshotRecoveryPending:false, lastRecoveryToken:null};
             onlineSaveSessionHint(ONLINE_SESSION);
@@ -16214,8 +16220,8 @@
             document.getElementById('onlineConfigDetails')?.classList.add('hidden');
             onlineSetText('onlineRoleLabel','ホスト');
             onlineSetText('onlineRoomCodeDisplay',code);
-            onlineSetRoomStatus('ルームを作成しました。友だちにコードを共有してください。');
-            onlineShowActionStatus(`ルーム ${code} を作成しました。友だちにコードを共有してください。`);
+            onlineSetRoomStatus(`ルームを作成しました。友だちにコードを共有してください。${presenceWarning}`);
+            onlineShowActionStatus(`ルーム ${code} を作成しました。友だちにコードを共有してください。${presenceWarning}`);
         }
 
         async function onlineJoinRoom() {
@@ -16225,64 +16231,86 @@
             const code = String(document.getElementById('onlineRoomCodeInput')?.value || '').toUpperCase().replace(/[^A-Z0-9]/g,'');
             if (!/^[A-HJ-NP-Z2-9]{8}$/.test(code)) throw new Error('8文字のルームコードを入力してください。');
             const uid = firebase.auth.currentUser.uid;
-            onlineShowActionStatus(`ルーム ${code} を確認しています……`);
-            const [metaSnapshot, playersSnapshot, teamsSnapshot, settingsSnapshot, stateSnapshot, selectionsSnapshot] = await onlineWithTimeout(Promise.all([
-                firebase.get(firebase.ref(firebase.database, `rooms/${code}/meta`)),
-                firebase.get(firebase.ref(firebase.database, `rooms/${code}/players`)),
-                firebase.get(firebase.ref(firebase.database, `rooms/${code}/teams`)),
-                firebase.get(firebase.ref(firebase.database, `rooms/${code}/settings`)),
-                firebase.get(firebase.ref(firebase.database, `rooms/${code}/state`)),
-                firebase.get(firebase.ref(firebase.database, `rooms/${code}/selections`))
-            ]), 15000, 'ルーム情報の取得');
-            const roomData = {
-                meta:metaSnapshot.val(), players:playersSnapshot.val() || {}, teams:teamsSnapshot.val() || {},
-                settings:settingsSnapshot.val() || {}, state:stateSnapshot.val(), selections:selectionsSnapshot.val() || {}
-            };
-            if (!roomData.meta || !roomData.teams.host) throw new Error('ルームが見つからないか、ホストの構築がありません。');
-            const phase = roomData.meta.phase;
-            if (!['waiting','preview','battle'].includes(phase)) throw new Error('このルームは募集を終了しています。');
-            const existingGuest = roomData.players.guest;
-            if (existingGuest?.uid && existingGuest.uid !== uid && existingGuest.online !== false) {
-                throw new Error('このルームには別のゲストが接続中です。');
-            }
-            // Mid-battle rejoin is allowed only for the same persisted anonymous user.
-            // A new guest cannot replace an opponent after the battle has started.
-            if (phase === 'battle' && (!existingGuest?.uid || existingGuest.uid !== uid || !roomData.teams.guest || !roomData.state)) {
-                throw new Error('対戦中のルームには、前回参加した同じブラウザアカウントからのみ再接続できます。');
-            }
-            const roomSettings = onlineSanitizeSettings(roomData.settings, AppState.battleSettings);
-            const team = (phase === 'battle' || (phase === 'preview' && existingGuest?.uid === uid && Array.isArray(roomData.teams.guest)))
-                ? onlineSanitizeInitialTeam(roomData.teams.guest, roomSettings) : onlineGetFullLocalTeam();
-            const rule = roomData.settings?.legendRule || 'off';
-            if (phase !== 'battle' && rule === 'off' && team.some(p => isRestrictedLegendaryPokemon(p) || !!p.isMythical || !!p.speciesData?.is_mythical))
-                throw new Error('ホストのルールは「禁止伝説・幻なし」です。構築を変更してください。');
-            if (phase !== 'battle' && rule === 'on' && team.filter(isRestrictedOrMythicalSlot).length > 2)
-                throw new Error('禁止伝説・幻は合計最大2体です。構築を変更してください。');
             const guestRef = firebase.ref(firebase.database, `rooms/${code}/players/guest`);
+            // The room-level .read rule only allows the host and the
+            // registered guest, so a new guest cannot read the room before
+            // joining. Register the guest node first: the players/guest
+            // rule itself enforces "room exists, phase is waiting" for a
+            // fresh guest, and the self-update rule covers rejoining as
+            // the same guest in preview/battle. Only then read the room.
             onlineShowActionStatus(`ルーム ${code} に参加しています……`);
+            let guestRegistered = false;
+            let phase = null;
+            let roomData = null;
             try {
-                await onlineWithTimeout(
-                    firebase.onDisconnect(guestRef).update({online:false,disconnectedAt:Date.now()}),
-                    10000, '切断時の接続状態の登録');
                 await onlineWithTimeout(
                     firebase.update(guestRef, onlineCleanForDatabase({uid,name:'ゲスト',online:true,lastSeen:Date.now()})),
                     10000, 'ゲスト情報の登録');
-                if (phase !== 'battle') {
+                guestRegistered = true;
+                // Presence is best-effort (needs the players/guest
+                // self-update rule); never abort the join over it.
+                await onlineWithTimeout(
+                    firebase.onDisconnect(guestRef).update({online:false,disconnectedAt:Date.now()}),
+                    10000, '切断時の接続状態の登録')
+                    .catch(error => onlineDiag('join:presence-ERROR', error?.message || error));
+                onlineShowActionStatus(`ルーム ${code} を確認しています……`);
+                const [metaSnapshot, playersSnapshot, teamsSnapshot, settingsSnapshot, stateSnapshot, selectionsSnapshot] = await onlineWithTimeout(Promise.all([
+                    firebase.get(firebase.ref(firebase.database, `rooms/${code}/meta`)),
+                    firebase.get(firebase.ref(firebase.database, `rooms/${code}/players`)),
+                    firebase.get(firebase.ref(firebase.database, `rooms/${code}/teams`)),
+                    firebase.get(firebase.ref(firebase.database, `rooms/${code}/settings`)),
+                    firebase.get(firebase.ref(firebase.database, `rooms/${code}/state`)),
+                    firebase.get(firebase.ref(firebase.database, `rooms/${code}/selections`))
+                ]), 15000, 'ルーム情報の取得');
+                roomData = {
+                    meta:metaSnapshot.val(), players:playersSnapshot.val() || {}, teams:teamsSnapshot.val() || {},
+                    settings:settingsSnapshot.val() || {}, state:stateSnapshot.val(), selections:selectionsSnapshot.val() || {}
+                };
+                if (!roomData.meta || !roomData.teams.host) throw new Error('ルームが見つからないか、ホストの構築がありません。');
+                phase = roomData.meta.phase;
+                if (!['waiting','preview','battle'].includes(phase)) throw new Error('このルームは募集を終了しています。');
+                // Mid-battle / preview rejoin is only possible as the same
+                // persisted anonymous user: registering above already
+                // failed for anyone else, and the stored team must exist.
+                if (phase !== 'waiting' && (!Array.isArray(roomData.teams.guest) || (phase === 'battle' && !roomData.state))) {
+                    throw new Error('対戦中のルームには、前回参加した同じブラウザアカウントからのみ再接続できます。');
+                }
+                const roomSettings = onlineSanitizeSettings(roomData.settings, AppState.battleSettings);
+                const team = phase === 'waiting'
+                    ? onlineGetFullLocalTeam()
+                    : onlineSanitizeInitialTeam(roomData.teams.guest, roomSettings);
+                const rule = roomData.settings?.legendRule || 'off';
+                if (phase !== 'battle' && rule === 'off' && team.some(p => isRestrictedLegendaryPokemon(p) || !!p.isMythical || !!p.speciesData?.is_mythical))
+                    throw new Error('ホストのルールは「禁止伝説・幻なし」です。構築を変更してください。');
+                if (phase !== 'battle' && rule === 'on' && team.filter(isRestrictedOrMythicalSlot).length > 2)
+                    throw new Error('禁止伝説・幻は合計最大2体です。構築を変更してください。');
+                if (phase === 'waiting') {
+                    // Drop any stale guest team first so the host cannot
+                    // advance to preview with a previous guest's team
+                    // while this join is still being validated.
+                    await onlineWithTimeout(
+                        firebase.remove(firebase.ref(firebase.database, `rooms/${code}/teams/guest`)),
+                        10000, '前回の構築の後片付け').catch(() => {});
                     AppState.battleSettings = roomSettings;
                     await onlineWithTimeout(
                         firebase.set(firebase.ref(firebase.database, `rooms/${code}/teams/guest`),
                             onlineCleanForDatabase(team)),
                         15000, '構築の送信');
                 }
-            } catch (joinWriteError) {
-                // Do not leave a half-joined guest node behind: it would
-                // block the next attempt (and other guests) even though
-                // this join failed. Mid-battle rejoin keeps its node so
-                // the same browser can reconnect again.
-                if (phase !== 'battle') {
+            } catch (joinError) {
+                // Do not leave a half-joined guest node behind in a
+                // waiting room: it would block the next attempt (and
+                // other guests). Preview/battle rejoin keeps its node so
+                // the same browser can reconnect again. If registration
+                // itself was denied, the node is not ours: never delete.
+                if (guestRegistered && phase !== 'preview' && phase !== 'battle') {
+                    await onlineWithTimeout(firebase.remove(firebase.ref(firebase.database, `rooms/${code}/teams/guest`)), 5000, '構築の後片付け').catch(() => {});
                     await onlineWithTimeout(firebase.remove(guestRef), 5000, '参加情報の後片付け').catch(() => {});
                 }
-                throw joinWriteError;
+                if (/permission[_-]?denied/i.test(`${joinError?.code || ''} ${joinError?.message || ''}`) && !guestRegistered) {
+                    throw new Error('ルームに参加できませんでした。コードが正しいか、ルームが参加受付中（ホスト待機中）か、別のゲストが参加済みでないか確認してください。対戦中のルームへは前回参加した同じブラウザからのみ再接続できます。');
+                }
+                throw joinError;
             }
             ONLINE_SESSION = {
                 role:'guest', code, roomUnsubscribe:null, localPhase:phase,
@@ -20414,13 +20442,24 @@
         async function onlineRegisterSessionPresence(session, firebase = ONLINE_FIREBASE) {
             if (!session || !firebase || ONLINE_SESSION !== session) return;
             const presenceRef = firebase.ref(firebase.database, `rooms/${session.code}/players/${session.role}`);
-            await firebase.onDisconnect(presenceRef).update({online:false, disconnectedAt:Date.now()});
-            await firebase.update(presenceRef, {
-                uid:firebase.auth.currentUser.uid,
-                name:session.role === 'host' ? 'ホスト' : 'ゲスト',
-                online:true,
-                lastSeen:Date.now()
-            });
+            // Best-effort: presence updates need a players/{role}
+            // self-update rule. If it is missing, reconnect/restore must
+            // still proceed; only the online flag goes stale.
+            try {
+                await firebase.onDisconnect(presenceRef).update({online:false, disconnectedAt:Date.now()});
+            } catch (error) {
+                onlineDiag('presence:onDisconnect-ERROR', error?.message || error);
+            }
+            try {
+                await firebase.update(presenceRef, {
+                    uid:firebase.auth.currentUser.uid,
+                    name:session.role === 'host' ? 'ホスト' : 'ゲスト',
+                    online:true,
+                    lastSeen:Date.now()
+                });
+            } catch (error) {
+                onlineDiag('presence:update-ERROR', error?.message || error);
+            }
         }
 
         async function onlineRecoverGuestAfterReconnect(session, firebase) {
@@ -20792,8 +20831,17 @@
                     session.lastLiveStateSignature = null;
                     try {
                         const firebase = await onlineGetFirebase();
-                        await firebase.remove(firebase.ref(firebase.database, `rooms/${session.code}/turns/${turnToResolve}`));
-                        await firebase.remove(firebase.ref(firebase.database, `rooms/${session.code}/forcedSwitch`));
+                        // The rules grant writes at turns/{turn}/hostAction
+                        // and forcedSwitch/requestId only, not at the
+                        // parent nodes, and the guest's action/choice can
+                        // only be deleted by the guest. Clear the host
+                        // nodes (best-effort); the guest's submitted
+                        // action stays and is re-accepted on retry, which
+                        // matches the guest being locked while waiting.
+                        await firebase.remove(firebase.ref(firebase.database, `rooms/${session.code}/turns/${turnToResolve}/hostAction`))
+                            .catch(error => onlineDiag('host:rollback-hostAction-ERROR', error?.message || error));
+                        await firebase.remove(firebase.ref(firebase.database, `rooms/${session.code}/forcedSwitch/requestId`))
+                            .catch(error => onlineDiag('host:rollback-forcedSwitch-ERROR', error?.message || error));
                         await onlinePublishBattleSnapshot(false);
                         await firebase.update(firebase.ref(firebase.database, `rooms/${session.code}/meta`), {
                             actionStatus:'ready', awaitingTurn:null, completedTurn:Number(AppState.battle?.turn)||0,
@@ -20953,7 +21001,11 @@
                     session.lastSnapshotVersion = Number(room.state.version)||0;
                     const interruptedTurn = Number(room.meta.awaitingTurn) || ((Number(room.state.battle?.turn)||0) + 1);
                     if (['waiting-guest','processing'].includes(room.meta.actionStatus)) {
-                        await firebase.remove(firebase.ref(firebase.database, `${base}/turns/${interruptedTurn}`));
+                        // Only the hostAction child is host-writable; the
+                        // guest action (if any) stays and is re-accepted
+                        // when the host chooses again.
+                        await firebase.remove(firebase.ref(firebase.database, `${base}/turns/${interruptedTurn}/hostAction`))
+                            .catch(error => onlineDiag('host:restore-hostAction-ERROR', error?.message || error));
                         const recoveryToken = `${Date.now()}-${Math.floor(Math.random()*1000000)}`;
                         await firebase.update(firebase.ref(firebase.database, `${base}/meta`), {
                             actionStatus:'ready', awaitingTurn:Number(room.state.battle?.turn||0)+1,
