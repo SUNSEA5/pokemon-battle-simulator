@@ -1625,11 +1625,101 @@
             }
         }
 
+        // Two-step in-page confirmation, used instead of the native confirm()
+        // for surrendering and deleting a saved team. Native dialogs are
+        // auto-cancelled by some automated/headless browsers (so the action
+        // could never be verified there) and are easy to mis-tap through on
+        // phones. First click arms the button: its label changes to e.g.
+        // 「本当に降参する？」, it pulses with a yellow outline, and only a
+        // second click on the same button within a few seconds runs the
+        // action. The armed state resets on timeout, on any other click, or
+        // on Escape. The `key` identifies what is being confirmed, so
+        // arming for one target and then switching targets re-arms instead
+        // of confirming the new target.
+        const TWO_STEP_CONFIRM_TIMEOUT_MS = 4000;
+        const _twoStepConfirmArmed = new Map(); // button -> armed state
+
+        function resetTwoStepConfirm(button) {
+            if (!button) return;
+            const state = _twoStepConfirmArmed.get(button);
+            if (!state) return;
+            clearTimeout(state.timer);
+            _twoStepConfirmArmed.delete(button);
+            button.textContent = state.originalText;
+            button.classList.remove('animate-pulse');
+            button.style.backgroundColor = state.originalBackgroundColor;
+            button.style.boxShadow = state.originalBoxShadow;
+            button.removeAttribute('aria-pressed');
+            if (state.originalTitle) button.title = state.originalTitle;
+            else button.removeAttribute('title');
+        }
+
+        // Returns true only when this click is the confirming second click
+        // for the same key; otherwise arms the button and returns false.
+        function armOrConfirmTwoStep(button, key, armedText) {
+            if (!button) return false;
+            const existing = _twoStepConfirmArmed.get(button);
+            if (existing && existing.key === key) {
+                resetTwoStepConfirm(button);
+                return true;
+            }
+            if (existing) clearTimeout(existing.timer);
+            const state = {
+                key,
+                // Keep the pre-arm appearance even when re-arming for a
+                // different key, so reset always restores the real label.
+                originalText: existing ? existing.originalText : button.textContent,
+                originalTitle: existing ? existing.originalTitle : (button.title || ''),
+                originalBackgroundColor: existing ? existing.originalBackgroundColor : button.style.backgroundColor,
+                originalBoxShadow: existing ? existing.originalBoxShadow : button.style.boxShadow,
+                timer: null
+            };
+            button.textContent = armedText;
+            button.classList.add('animate-pulse');
+            // Inline styles (not extra Tailwind classes) so the armed look
+            // does not depend on utility-class ordering in the CDN build.
+            button.style.backgroundColor = '#b91c1c';
+            button.style.boxShadow = '0 0 0 3px #fde047';
+            button.setAttribute('aria-pressed', 'true');
+            button.title = 'もう一度押すと実行します（数秒たつか、別の場所を押すと元に戻ります）';
+            state.timer = setTimeout(() => resetTwoStepConfirm(button), TWO_STEP_CONFIRM_TIMEOUT_MS);
+            _twoStepConfirmArmed.set(button, state);
+            return false;
+        }
+
+        // Any other operation cancels an armed confirmation. The arming /
+        // confirming click itself targets the armed button, so it is
+        // excluded here (its own handler runs first, in bubble order).
+        document.addEventListener('click', (event) => {
+            for (const button of [..._twoStepConfirmArmed.keys()]) {
+                if (!button.contains(event.target)) resetTwoStepConfirm(button);
+            }
+        });
+        document.addEventListener('keydown', (event) => {
+            if (event.key !== 'Escape') return;
+            for (const button of [..._twoStepConfirmArmed.keys()]) resetTwoStepConfirm(button);
+        });
+
         async function deleteSelectedTeam() {
+            // Arm/confirm synchronously from the selected id, before any
+            // await, so a fast double-click cannot slip past the first step
+            // while the record is being fetched.
+            const selectedId = DOM.builder.savedTeamSelect?.value || '';
+            if (!selectedId) {
+                resetTwoStepConfirm(DOM.builder.deleteTeam);
+                setSaveStatus('削除する構築を選択してください。', true);
+                return;
+            }
+            if (!armOrConfirmTwoStep(DOM.builder.deleteTeam, `delete-team:${selectedId}`, '本当に削除する？')) {
+                const selectedLabel = DOM.builder.savedTeamSelect?.selectedOptions?.[0]?.textContent || '';
+                setSaveStatus(`選択中の保存済み構築（${selectedLabel}）を削除しますか？削除する場合は数秒以内にもう一度「本当に削除する？」を押してください。この操作は取り消せません。`, true);
+                return;
+            }
             try {
                 const current = await getSelectedSavedTeam();
-                if (!current) { setSaveStatus('削除する構築を選択してください。', true); return; }
-                if (!confirm(`保存済み構築「${current.name}」を削除しますか？この操作は取り消せません。`)) return;
+                // Selection changed while fetching: do not delete a team the
+                // user did not confirm.
+                if (!current || current.id !== selectedId) { setSaveStatus('削除する構築が見つかりません。', true); return; }
                 await teamStorageDelete('teams', current.id);
                 await refreshSavedTeamSelect();
                 setSaveStatus(`「${current.name}」を削除しました。`);
@@ -3042,6 +3132,10 @@
             if(DOM.builder.restoreDraft) DOM.builder.restoreDraft.onclick = restoreSelectedDraft;
             if(DOM.builder.deleteDraft) DOM.builder.deleteDraft.onclick = deleteSelectedDraft;
             if(DOM.builder.savedTeamSelect) DOM.builder.savedTeamSelect.onchange = async () => {
+                // Changing the selection (including via keyboard, which the
+                // document-click disarm does not see) cancels a pending
+                // two-step delete confirmation.
+                resetTwoStepConfirm(DOM.builder.deleteTeam);
                 const selected = await getSelectedSavedTeam().catch(() => null);
                 if (selected && DOM.builder.saveName) DOM.builder.saveName.value = selected.name || '';
             };
@@ -3247,9 +3341,7 @@
                 if(DOM.battle.switchModal) DOM.battle.switchModal.classList.add('hidden');
             };
 
-            if(DOM.battle.btnRun) DOM.battle.btnRun.onclick = () => {
-                if(confirm("勝負から逃げ出しますか？")) surrenderBattle();
-            };
+            if(DOM.battle.btnRun) DOM.battle.btnRun.onclick = handleSurrenderButtonClick;
         }
 
         function validateEVs() {
@@ -4406,11 +4498,36 @@
             renderBattleUI();
         }
 
+        // Surrender / leave-room button, shared by the offline handler and
+        // the online redefinition below so both use the same two-step
+        // in-page confirmation instead of native confirm(). ONLINE_SESSION
+        // and onlineLeaveRoom are declared later in this script; they are
+        // only read here at click time, after the whole script has run.
+        function handleSurrenderButtonClick() {
+            cacheDOM();
+            const online = !!ONLINE_SESSION;
+            const armedText = online ? '本当に退出する？' : '本当に降参する？';
+            if (!armOrConfirmTwoStep(DOM.battle.btnRun, online ? 'online-leave-room' : 'surrender', armedText)) {
+                // Local-only prompt: write the message box directly instead
+                // of logMsg(), which would also record the prompt in the
+                // battle log and stream it to the online opponent.
+                if (DOM.battle.msg) {
+                    DOM.battle.msg.textContent = online
+                        ? 'フレンド対戦を終了してルームから退出しますか？ もう一度「本当に退出する？」を押すと退出します。'
+                        : '勝負から逃げ出しますか？ もう一度「本当に降参する？」を押すと降参します。';
+                }
+                return;
+            }
+            if (online) onlineLeaveRoom();
+            else surrenderBattle();
+        }
+
         // Surrender (offline): record the loss and show the result screen
         // instead of reloading the page, which used to skip the defeat
         // handling and overwrite the saved 6-Pokémon team with the 3 selected.
         function surrenderBattle() {
             cacheDOM();
+            resetTwoStepConfirm(DOM.battle.btnRun);
             if (AppState.battle._battleEnded) return;
             AppState.battle._battleEnded = true;
             AppState.battle.isAnimating = false;
@@ -4438,6 +4555,9 @@
             AppState.previewSelectedPlayer = [];
             AppState.previewSelectedEnemy = [];
             cacheDOM();
+            // Never carry an armed surrender confirmation into the next
+            // battle (also covers onlineLeaveRoom, which returns here).
+            resetTwoStepConfirm(DOM.battle.btnRun);
             DOM.screens.preview.classList.add('hidden');
             DOM.screens.battle.classList.add('hidden');
             DOM.screens.builder.classList.remove('hidden');
@@ -15215,10 +15335,9 @@
 
         window.addEventListener('DOMContentLoaded', setupOnlineUI, {once:true});
         window.addEventListener('DOMContentLoaded', () => {
-            if (DOM?.battle?.btnRun) DOM.battle.btnRun.onclick = () => {
-                if (!ONLINE_SESSION) { if (confirm('勝負から逃げ出しますか？')) surrenderBattle(); return; }
-                if (confirm('フレンド対戦を終了してルームから退出しますか？')) onlineLeaveRoom();
-            };
+            // Same two-step handler as offline; it branches on
+            // ONLINE_SESSION at click time (surrender vs. leave room).
+            if (DOM?.battle?.btnRun) DOM.battle.btnRun.onclick = handleSurrenderButtonClick;
         }, {once:true});
 
         // Replace enemy preview selection with a true mutual 3-of-6 selection in friend mode.
