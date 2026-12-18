@@ -4947,7 +4947,10 @@
                 btns.forEach(b => b.disabled = !canInteract);
             }
             if(DOM.battle.btnSwitch) DOM.battle.btnSwitch.disabled = !canInteract;
-            if(DOM.battle.btnRun) DOM.battle.btnRun.disabled = !canInteract;
+            // Online surrender/leave must stay available while waiting for
+            // the opponent; otherwise a vanished host traps the guest in a
+            // battle screen with every button disabled.
+            if(DOM.battle.btnRun) DOM.battle.btnRun.disabled = !canInteract && !ONLINE_SESSION;
             // Keep gimmick buttons in sync with the other controls. They were
             // only ever disabled (rampage / online locks) and never re-enabled,
             // which left a stale disabled state across battles and rule changes.
@@ -14429,6 +14432,10 @@
         const ONLINE_CONFIG_KEY = 'kuroko-firebase-config-v1';
         const ONLINE_SDK_VERSION = '13.4.0';
         let ONLINE_SESSION = null;
+        // Set while the user is manually creating/joining a room. The
+        // saved-session restore that starts on page load must never
+        // overwrite a manual join that began before restore finished.
+        let ONLINE_MANUAL_SESSION_PENDING = false;
         let ONLINE_FIREBASE = null;
         const ONLINE_DIAG_LINES = [];
 
@@ -16429,20 +16436,22 @@
             document.getElementById('btnCreateOnlineRoom')?.addEventListener('click', async () => {
                 onlineSetRoomButtonsBusy(true, '作成中…');
                 onlineShowActionStatus('ルームを作成しています……');
+                ONLINE_MANUAL_SESSION_PENDING = true;
                 try { await onlineCreateRoom(); }
                 catch (error) {
                     console.error(error);
                     onlineShowActionStatus(onlineDescribeError(error, 'ルームを作成できませんでした。'), true);
-                } finally { onlineSetRoomButtonsBusy(false); }
+                } finally { ONLINE_MANUAL_SESSION_PENDING = false; onlineSetRoomButtonsBusy(false); }
             });
             document.getElementById('btnJoinOnlineRoom')?.addEventListener('click', async () => {
                 onlineSetRoomButtonsBusy(true, '参加中…');
                 onlineShowActionStatus('ルームに参加しています……');
+                ONLINE_MANUAL_SESSION_PENDING = true;
                 try { await onlineJoinRoom(); }
                 catch (error) {
                     console.error(error);
                     onlineShowActionStatus(onlineDescribeError(error, 'ルームに参加できませんでした。ルームコードとFirebaseルールを確認してください。'), true);
-                } finally { onlineSetRoomButtonsBusy(false); }
+                } finally { ONLINE_MANUAL_SESSION_PENDING = false; onlineSetRoomButtonsBusy(false); }
             });
             document.getElementById('btnCopyOnlineCode')?.addEventListener('click', async () => {
                 try { await navigator.clipboard.writeText(ONLINE_SESSION?.code || ''); onlineSetRoomStatus('ルームコードをコピーしました。'); }
@@ -20980,7 +20989,7 @@
         }
 
         async function onlineTryRestoreSavedSession() {
-            if (ONLINE_SESSION) return false;
+            if (ONLINE_SESSION || ONLINE_MANUAL_SESSION_PENDING) return false;
             let hint = null;
             try { hint = JSON.parse(localStorage.getItem(ONLINE_SESSION_STORAGE_KEY) || 'null'); } catch (_) {}
             if (!hint?.code || !['host','guest'].includes(hint.role)) return false;
@@ -21008,6 +21017,9 @@
                 onlineClearSessionHint();
                 return false;
             }
+            // A manual create/join that started while restore was fetching
+            // wins: never overwrite its session with the saved one.
+            if (ONLINE_SESSION || ONLINE_MANUAL_SESSION_PENDING) return false;
             ONLINE_SESSION = {
                 role:hint.role, code:hint.code, roomUnsubscribe:null, localPhase:room.meta.phase,
                 snapshotVersion:Number(room.state?.version)||0, lastSnapshotVersion:0,
