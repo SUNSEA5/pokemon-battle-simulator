@@ -7608,7 +7608,7 @@
                 const endEnemy = AppState.enemyTeam[AppState.battle.enemyActiveIdx];
                 if (endPlayer) endPlayer._protected = false;
                 if (endEnemy) endEnemy._protected = false;
-                if (battleStillRunning && !AppState.battle.forcedSwitch) {
+                if (battleStillRunning && !AppState.battle.forcedSwitch && !AppState.battle._battleEnded) {
                     AppState.battle.isAnimating = false;
                     renderBattleUI();
                     enableControls(true);
@@ -8993,6 +8993,7 @@
             const hasAlive = team.some(p => p.currentHp > 0);
             
             if(!hasAlive) {
+                AppState.battle._battleEnded = true;
                 delete AppState.battle._pendingTurnContinuation;
                 delete AppState.battle._turnIntents;
                 AppState.battle.forcedSwitch = false;
@@ -20966,6 +20967,10 @@
                             && !DOM.screens?.battle?.classList.contains('hidden')) {
                             renderBattleUI();
                             enableControls(true);
+                        } else if (AppState.battle?._battleEnded) {
+                            // Re-render the result screen (return button)
+                            // instead of leaving move buttons enabled.
+                            onlineRenderEndState();
                         } else {
                             enableControls(false);
                         }
