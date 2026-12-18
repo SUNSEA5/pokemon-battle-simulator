@@ -764,7 +764,7 @@
             'rocky-helmet': { name: 'ゴツゴツメット', desc: '接触する物理技を受けた相手のHPを最大HPの1/6削る' },
             'black-sludge': { name: 'くろいヘドロ', desc: 'どくタイプは毎ターン最大HPの1/16回復。それ以外は最大HPの1/8ダメージ（マジックガードで無効）' },
             'heavy-duty-boots': { name: 'あつぞこブーツ', desc: '場の仕掛けによるダメージを受けない' },
-            'safety-goggles': { name: 'ぼうじんゴーグル', desc: '天候や粉系の影響を防ぐ（この簡易版では天候関連のみ）' },
+            'safety-goggles': { name: 'ぼうじんゴーグル', desc: '天候ダメージと粉系の技の影響を防ぐ' },
             'covert-cloak': { name: 'おんみつマント', desc: '追加効果による影響を受けにくくする' },
             'weakness-policy': { name: 'じゃくてんほけん', desc: '効果抜群の技を受けると攻撃・特攻が2段階上昇相当' },
             'air-balloon': { name: 'ふうせん', desc: 'じめんタイプの技を無効化。ダメージを受けると割れる' },
@@ -3200,6 +3200,27 @@
                     config.evs[inp.getAttribute('data-stat')] = parseInt(inp.value) || 0;
                 });
 
+                // Record whether this species can still evolve so Eviolite
+                // only benefits not-fully-evolved Pokemon. Failure leaves
+                // canEvolve undefined, which keeps the legacy behavior.
+                try {
+                    const chainUrl = config.speciesData?.evolution_chain?.url;
+                    const speciesName = config.speciesData?.name;
+                    if (chainUrl && speciesName) {
+                        const chainData = await fetchPokeApiJson(chainUrl, { retries: 1, timeoutMs: 5000 });
+                        const findNode = node => {
+                            if (!node) return null;
+                            if (node.species?.name === speciesName) return node;
+                            for (const child of node.evolves_to || []) {
+                                const found = findNode(child);
+                                if (found) return found;
+                            }
+                            return null;
+                        };
+                        const node = findNode(chainData?.chain);
+                        if (node) config.canEvolve = (node.evolves_to || []).length > 0;
+                    }
+                } catch (_) { /* keep previous canEvolve value */ }
                 config.stats = calculateStats(config.baseStats, config.evs, config.nature);
                 config.maxHp = config.stats.hp;
                 config.currentHp = config.stats.hp;
@@ -5485,7 +5506,7 @@
             const status = getMoveStatus(move);
             const canApplyStatus = status === 'confusion' ? defender.confusionTurns <= 0 : !defender.status;
             if (status && canApplyStatus && Math.random() * 100 < (move.ailment_chance || 100)) {
-                if (applyStatus(defender, status, attacker.name)) {
+                if (applyStatus(defender, status, attacker.name, { attacker, move })) {
                     logMsg(`${defender.name} は ${getStatusLabel(defender)} になった！`);
                     await sleep(650);
                 }
@@ -5629,7 +5650,7 @@
             }
             if (name === 'rapid-spin') {
                 const own = side === 'player' ? AppState.battle.hazards.player : AppState.battle.hazards.enemy;
-                own.stealthRock = false; own.spikes = 0; own.toxicSpikes = 0; own.stickyWeb = false;
+                own.stealthRock = false; own.steelSpikes = false; own.spikes = 0; own.toxicSpikes = 0; own.stickyWeb = false;
                 return false;
             }
             if (name === 'defog' || name === 'tidy-up') {
@@ -8600,6 +8621,9 @@
             if(attackerHeldItemId === 'wise-glasses' && move.damage_class === 'special') otherDamageMults.push(1.1);
             if(['black-glasses','dread-plate'].includes(attackerHeldItemId) && String(move.type || '').toLowerCase() === 'dark') otherDamageMults.push(1.2);
             if(attacker.ability === 'neuroforce' && pureTypeMultForDamage > 1) otherDamageMults.push(1.25);
+            // Max Moves deal 1/4 damage through Protect (damage stage,
+            // not a power reduction, so fixed modifiers still apply first).
+            if(move._maxMoveIntoProtect) otherDamageMults.push(0.25);
 
             let damage = 0;
             let damageToPokemon = 0;
@@ -10620,7 +10644,8 @@
         }
         if (a === 'gooey' || a === 'tangling-hair') { if (changeStatStage(attacker,'speed',-1,defender)) msgs.push(`${attacker.name} の すばやさが さがった！`); }
         if (a === 'cotton-down' && attacker.currentHp > 0) { if (changeStatStage(attacker,'speed',-1,defender)) msgs.push(`${attacker.name} の すばやさが さがった！`); }
-        if (a === 'cute-charm' && roll < 30 && attacker.gender && defender.gender && attacker.gender !== defender.gender) { attacker.infatuated = true; msgs.push(`${attacker.name} は メロメロに なった！`); }
+        if (a === 'cute-charm' && roll < 30 && attacker.gender && defender.gender && attacker.gender !== 'genderless' && defender.gender !== 'genderless' && attacker.gender !== defender.gender
+            && !['oblivious','aroma-veil'].includes(normAbility(attacker.ability))) { attacker.infatuated = true; attacker._infatuatedWith = defender; msgs.push(`${attacker.name} は メロメロに なった！`); }
         if (a === 'cursed-body' && roll < 30) { defender._cursedBody = true; msgs.push(`${attacker.name} の 技が かなしばりに なった！`); }
         if (a === 'wandering-spirit' && attacker.ability && !FORM_ABILITIES.has(normAbility(attacker.ability))) {
             const tmp=attacker.ability; attacker.ability=defender.ability; defender.ability=tmp; msgs.push(`${attacker.name} と ${defender.name} の とくせいが いれかわった！`);
@@ -10707,7 +10732,8 @@
         let p = _getEffectiveMovePriorityAbility(pokemon,move);
         if (!pokemon || !move) return p;
         const a=normAbility(pokemon.ability);
-        if (a==='stall') p = -10;
+        // Stall does not change priority; it moves last within the same
+        // priority bracket (handled in getSamePriorityBoost).
         // Prankster (+1) and Triage (+3) are applied once in the base
         // getEffectiveMovePriority; adding them here again doubled them.
         if (a==='gale-wings' && move.type==='flying' && pokemon.currentHp===pokemon.maxHp && (move.priority||0)===0) p = 1;
@@ -11629,9 +11655,10 @@
             const gmax = pokemon.gigantamaxMode === 'gigantamax' && pokemon.canGigantamax ? getGmaxData(pokemon) : null;
             const useGmax = !!gmax && originalType === gmax.type;
             const maxData = useGmax ? [gmax.name,gmax.en] : (DYNAMAX_MAX_MOVE_NAMES[originalType] || ['ダイアタック','max-strike']);
+            const fixed160Gmax = useGmax && ['g-max-drum-solo','g-max-fireball','g-max-hydrosnipe'].includes(maxData[1]);
             return {
                 ...retained, name:maxData[0], nameEn:maxData[1], type:originalType,
-                power:getDynamaxMovePower(isOhko ? 75 : originalMove.power, originalType), damage_class:originalMove.damage_class === 'special' ? 'special' : 'physical',
+                power:fixed160Gmax ? 160 : getDynamaxMovePower(isOhko ? 75 : originalMove.power, originalType), damage_class:originalMove.damage_class === 'special' ? 'special' : 'physical',
                 priority:0, accuracy:100, contact:false, isSound:false,
                 recoilFraction:0, maxHpSelfDamageFraction:0, recoilOnMiss:false, drain:0, healing:0,
                 ailment:null, ailment_chance:0, statChanges:null, flinchChance:0, statusChance:0,
@@ -11787,6 +11814,7 @@
                     defender._gmaxResidualTurns = 4;
                     defender._gmaxResidualSource = attacker;
                     defender._gmaxResidualFraction = 1/6;
+                    defender._gmaxResidualImmuneType = type;
                     msg = `${defender.name} は キョダイマックスわざの 余波を 受ける！`;
                 } else if (move.nameEn === 'g-max-tartness') {
                     changeStatStage(defender,'defense',-1); msg = `${defender.name} の ぼうぎょが さがった！`;
@@ -11840,11 +11868,16 @@
                 } else if (move.nameEn === 'g-max-steelsurge' || move.nameEn === 'g-max-stonesurge') {
                     const hazards = AppState.battle.hazards || (AppState.battle.hazards = {player:{stealthRock:false,spikes:0,toxicSpikes:0,stickyWeb:false},enemy:{stealthRock:false,spikes:0,toxicSpikes:0,stickyWeb:false}});
                     const targetHazards = hazards[defenderSide] || (hazards[defenderSide] = {stealthRock:false,spikes:0,toxicSpikes:0,stickyWeb:false});
-                    targetHazards.stealthRock = true;
-                    msg = `${defender.name} 側に とがった岩が ばらまかれた！`;
+                    if (move.nameEn === 'g-max-steelsurge') {
+                        targetHazards.steelSpikes = true;
+                        msg = `${defender.name} 側に はがねのとげが ばらまかれた！`;
+                    } else {
+                        targetHazards.stealthRock = true;
+                        msg = `${defender.name} 側に とがった岩が ばらまかれた！`;
+                    }
                 } else if (move.nameEn === 'g-max-wind-rage') {
                     const hazardSide = AppState.battle.hazards?.[defenderSide];
-                    if (hazardSide) { hazardSide.stealthRock = false; hazardSide.spikes = 0; hazardSide.toxicSpikes = 0; hazardSide.stickyWeb = false; }
+                    if (hazardSide) { hazardSide.stealthRock = false; hazardSide.steelSpikes = false; hazardSide.spikes = 0; hazardSide.toxicSpikes = 0; hazardSide.stickyWeb = false; }
                     const veil = AppState.battle.reflectTurns || {};
                     delete veil[defenderSide];
                     msg = `${defender.name} 側の 設置物が 吹き飛ばされた！`;
@@ -11981,7 +12014,7 @@
             let result;
             try {
                 if (defender._protected && !defender._maxGuardProtected && transformed._isDynamaxMove && !transformed._isMaxGuard && !['g-max-one-blow','g-max-rapid-flow'].includes(transformed.nameEn) && transformed.power > 0) {
-                    transformed = {...transformed, power:Math.max(1,Math.floor(transformed.power/4)), _maxMoveIntoProtect:true};
+                    transformed = {...transformed, _maxMoveIntoProtect:true};
                     attacker.moves[moveIdx] = transformed;
                 }
                 result = await _executeMoveDynamaxBase(attackerSide, moveIdx);
@@ -12052,7 +12085,7 @@
                 }
                 if (Number(p._gmaxTrappedTurns) > 0) p._gmaxTrappedTurns = Math.max(0, Number(p._gmaxTrappedTurns)-1);
                 if (Number(p._gmaxResidualTurns) > 0) {
-                    if (!p.types?.includes('grass') && p.ability !== 'magic-guard') {
+                    if (!p.types?.includes(p._gmaxResidualImmuneType || 'grass') && p.ability !== 'magic-guard') {
                         const chip = Math.max(1,Math.floor(p.maxHp * (Number(p._gmaxResidualFraction)||1/6)));
                         p.currentHp = Math.max(0,p.currentHp-chip);
                         updateHpBar(p,side==='player'?DOM.battle.player:DOM.battle.enemy);
@@ -12060,7 +12093,7 @@
                         await sleep(350);
                     }
                     p._gmaxResidualTurns = Math.max(0,p._gmaxResidualTurns-1);
-                    if (!p._gmaxResidualTurns) { p._gmaxResidualSource=null; p._gmaxResidualFraction=0; }
+                    if (!p._gmaxResidualTurns) { p._gmaxResidualSource=null; p._gmaxResidualFraction=0; p._gmaxResidualImmuneType=null; }
                 }
             }
             tickDynamaxTurnCounters();
@@ -14408,6 +14441,366 @@
             return onlineCleanForDatabase(team);
         }
 
+
+        // ---------------------------------------------------------------
+        // Phase 4: validation / sanitization of received online data.
+        // The opponent's team arrives as plain JSON in Firebase, so every
+        // numeric field is clamped, EVs/IVs/level are forced into the
+        // legal range, actual stats are recalculated from base stats +
+        // EVs + nature (transmitted stats are never trusted), duplicate
+        // species / held items are neutralized, and malformed entries are
+        // replaced with a harmless placeholder instead of throwing.
+        // Residual risk: base stats, typing, ability and move data are
+        // not checked against a canonical Pokedex (that would need an
+        // async fetch per Pokemon before preview), so a modified client
+        // can still lie about those within the clamps below. The host
+        // remains authoritative for battle resolution.
+        // ---------------------------------------------------------------
+        const ONLINE_STAT_KEYS = ['hp','attack','defense','special-attack','special-defense','speed'];
+        const ONLINE_BASE_STAT_CAPS = { hp:255, attack:190, defense:230, 'special-attack':194, 'special-defense':230, speed:200 };
+        function onlineClampNumber(value, min, max, fallback) {
+            const n = Number(value);
+            if (!Number.isFinite(n)) return fallback;
+            return Math.min(max, Math.max(min, n));
+        }
+        function onlineCleanText(value, maxLength = 60) {
+            return String(value ?? '').replace(/[<>&"']/g, '').slice(0, maxLength);
+        }
+        function onlinePlaceholderPokemon(index) {
+            const baseStats = { hp:50, attack:50, defense:50, 'special-attack':50, 'special-defense':50, speed:50 };
+            const stats = calculateStats(baseStats, {}, 'hardy');
+            return {
+                id: 0, speciesId: 0, name: `不明なポケモン${index + 1}`, nameJa: `不明なポケモン${index + 1}`,
+                nameEn: `unknown-${index + 1}`, variantName: `unknown-${index + 1}`,
+                types: ['normal'], teraType: 'normal', baseStats, stats, evs: {}, nature: 'hardy',
+                ability: 'none', abilityJa: '', item: 'none', level: 50, weightKg: 10,
+                maxHp: stats.hp, currentHp: stats.hp, status: null, confusionTurns: 0,
+                statStages: { hp:0, attack:0, defense:0, 'special-attack':0, 'special-defense':0, speed:0 },
+                moves: [{ name:'たいあたり', nameEn:'tackle', power:40, type:'normal', damage_class:'physical',
+                    target:'selected-pokemon', priority:0, accuracy:100, contact:true, basePp:35, maxPp:20, pp:20 }],
+                spriteFront: '', spriteBack: '', _onlinePlaceholder: true
+            };
+        }
+        function onlineSanitizeMove(rawMove) {
+            if (!rawMove || typeof rawMove !== 'object') return null;
+            const move = deepClone(rawMove);
+            for (const key of ['__proto__','constructor','prototype']) delete move[key];
+            move.name = onlineCleanText(move.name || move.nameEn || '技', 40);
+            move.nameEn = onlineCleanText(move.nameEn || '', 60).toLowerCase().replace(/[^a-z0-9-]/g, '');
+            if (!move.nameEn) return null;
+            move.type = Object.prototype.hasOwnProperty.call(TYPE_NAMES, move.type) ? move.type : 'normal';
+            move.damage_class = ['physical','special','status'].includes(move.damage_class) ? move.damage_class : 'physical';
+            move.power = move.damage_class === 'status'
+                ? 0 : Math.round(onlineClampNumber(move.power, 0, 250, 0));
+            move.priority = Math.round(onlineClampNumber(move.priority, -7, 5, 0));
+            move.accuracy = move.accuracy === null ? null
+                : Math.round(onlineClampNumber(move.accuracy, 1, 100, 100));
+            move.contact = !!move.contact;
+            // Champions PP table caps every move at 20 (Protect/Recover 16).
+            const basePp = Number(move.basePp);
+            move.maxPp = Number.isFinite(basePp) && basePp > 0
+                ? championsPPFromBasePP(basePp, move.nameEn)
+                : Math.round(onlineClampNumber(move.maxPp, 1, 20, 20));
+            move.pp = move.maxPp;
+            for (const key of ['ailment_chance','flinch_chance','stat_chance']) {
+                if (move[key] !== undefined) move[key] = onlineClampNumber(move[key], 0, 100, 0);
+            }
+            if (move.healing !== undefined) move.healing = onlineClampNumber(move.healing, -100, 100, 0);
+            if (move.drain !== undefined) move.drain = onlineClampNumber(move.drain, -100, 100, 0);
+            if (move.crit_rate !== undefined) move.crit_rate = Math.round(onlineClampNumber(move.crit_rate, 0, 3, 0));
+            for (const key of ['recoilFraction','maxHpSelfDamageFraction']) {
+                if (move[key] !== undefined) move[key] = onlineClampNumber(move[key], 0, 1, 0);
+            }
+            for (const key of ['min_hits','max_hits','min_turns','max_turns']) {
+                if (move[key] !== undefined && move[key] !== null) move[key] = Math.round(onlineClampNumber(move[key], 1, 10, 1));
+            }
+            // Do not let a received move point the client at arbitrary URLs.
+            delete move.url;
+            if (!Array.isArray(move.stat_changes)) move.stat_changes = [];
+            move.stat_changes = move.stat_changes.slice(0, 6).map(change => ({
+                stat: { name: ONLINE_STAT_KEYS.includes(change?.stat?.name) ? change.stat.name : 'attack' },
+                change: Math.round(onlineClampNumber(change?.change, -6, 6, 0))
+            })).filter(change => change.change !== 0);
+            return move;
+        }
+        function onlineSanitizeInitialPokemon(raw, index) {
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return onlinePlaceholderPokemon(index);
+            let pokemon;
+            try { pokemon = deepClone(raw); } catch (_) { return onlinePlaceholderPokemon(index); }
+            for (const key of ['__proto__','constructor','prototype']) delete pokemon[key];
+            pokemon.name = onlineCleanText(pokemon.name || pokemon.nameJa || pokemon.nameEn || `ポケモン${index + 1}`, 40);
+            pokemon.nameJa = onlineCleanText(pokemon.nameJa || pokemon.name, 40);
+            pokemon.nameEn = onlineCleanText(pokemon.nameEn || '', 60).toLowerCase();
+            pokemon.variantName = onlineCleanText(pokemon.variantName || pokemon.nameEn, 60).toLowerCase();
+            pokemon.speciesId = Math.round(onlineClampNumber(pokemon.speciesId ?? pokemon.speciesData?.id, 0, 100000, 0)) || null;
+            pokemon.id = Math.round(onlineClampNumber(pokemon.id, 0, 100000, pokemon.speciesId || 0));
+            const rawTypes = Array.isArray(pokemon.types) ? pokemon.types : [];
+            pokemon.types = [...new Set(rawTypes.filter(t => Object.prototype.hasOwnProperty.call(TYPE_NAMES, t) && t !== 'stellar'))].slice(0, 2);
+            if (!pokemon.types.length) pokemon.types = ['normal'];
+            // Ogerpon / Terapagos Tera types are fixed by form in the main series.
+            const fixedTera = onlineFixedTeraType(pokemon);
+            pokemon.teraType = fixedTera
+                || (Object.prototype.hasOwnProperty.call(TYPE_NAMES, pokemon.teraType) ? pokemon.teraType : pokemon.types[0]);
+            pokemon.baseStats = {};
+            for (const key of ONLINE_STAT_KEYS) {
+                pokemon.baseStats[key] = Math.round(onlineClampNumber(raw.baseStats?.[key], 1, ONLINE_BASE_STAT_CAPS[key], 50));
+            }
+            // EVs: per-stat cap 252, total cap 510 (trim the excess).
+            pokemon.evs = {};
+            let evTotal = 0;
+            for (const key of ONLINE_STAT_KEYS) {
+                pokemon.evs[key] = Math.round(onlineClampNumber(raw.evs?.[key], 0, 252, 0));
+                evTotal += pokemon.evs[key];
+            }
+            if (evTotal > 510) {
+                let excess = evTotal - 510;
+                for (const key of [...ONLINE_STAT_KEYS].sort((a, b) => pokemon.evs[b] - pokemon.evs[a])) {
+                    const cut = Math.min(excess, pokemon.evs[key]);
+                    pokemon.evs[key] -= cut;
+                    excess -= cut;
+                    if (excess <= 0) break;
+                }
+            }
+            // IVs are not selectable in this simulator (always 31 in
+            // calculateStats); clamp a transmitted ivs field if present
+            // and honor values below 31 so they cannot be inflated.
+            pokemon.ivs = {};
+            for (const key of ONLINE_STAT_KEYS) {
+                pokemon.ivs[key] = Math.round(onlineClampNumber(raw.ivs?.[key], 0, 31, 31));
+            }
+            pokemon.nature = Object.prototype.hasOwnProperty.call(NATURES, pokemon.nature) ? pokemon.nature : 'hardy';
+            pokemon.level = 50;
+            // Recalculate actual stats; never trust transmitted stats.
+            pokemon.stats = {};
+            const nature = NATURES[pokemon.nature];
+            for (const key of ONLINE_STAT_KEYS) {
+                const base = pokemon.baseStats[key];
+                const evPart = Math.floor(pokemon.evs[key] / 4);
+                if (key === 'hp') {
+                    pokemon.stats[key] = base === 1 ? 1
+                        : Math.floor((2 * base + pokemon.ivs[key] + evPart) * 50 / 100) + 60;
+                } else {
+                    let value = Math.floor((2 * base + pokemon.ivs[key] + evPart) * 50 / 100) + 5;
+                    if (nature.up === key) value = Math.floor(value * 1.1);
+                    if (nature.down === key) value = Math.floor(value * 0.9);
+                    pokemon.stats[key] = Math.max(1, value);
+                }
+            }
+            pokemon.maxHp = pokemon.stats.hp;
+            pokemon.currentHp = pokemon.maxHp;
+            pokemon.ability = normalizeBattleAbilityId(onlineCleanText(pokemon.ability || 'none', 60)) || 'none';
+            pokemon.abilityJa = onlineCleanText(pokemon.abilityJa || '', 40);
+            const itemId = normalizeBattleItemId(pokemon.item || 'none');
+            pokemon.item = Object.prototype.hasOwnProperty.call(ITEMS, itemId) ? itemId : 'none';
+            pokemon.weightKg = onlineClampNumber(pokemon.weightKg, 0.1, 1000, 10);
+            for (const key of ['spriteFront','spriteBack']) {
+                const url = String(pokemon[key] || '');
+                pokemon[key] = /^https:\/\/[A-Za-z0-9._~:\/?#\[\]@!$&'()*+,;=%-]+$/.test(url) ? url : '';
+            }
+            if (typeof pokemon.canEvolve !== 'boolean') delete pokemon.canEvolve;
+            if (!['male','female','genderless'].includes(pokemon.gender)) delete pokemon.gender;
+            // Moves: at most 4, no duplicates, PP reset to the legal max.
+            const seenMoves = new Set();
+            pokemon.moves = (Array.isArray(raw.moves) ? raw.moves : [])
+                .map(onlineSanitizeMove)
+                .filter(move => move && !seenMoves.has(move.nameEn) && seenMoves.add(move.nameEn))
+                .slice(0, 4);
+            if (!pokemon.moves.length) pokemon.moves = onlinePlaceholderPokemon(index).moves;
+            // Strip any pre-battle state a modified client may have set.
+            pokemon.status = null;
+            pokemon.confusionTurns = 0;
+            pokemon.flinched = false;
+            pokemon.infatuated = false;
+            pokemon.substituteHp = 0;
+            pokemon.substituteMaxHp = 0;
+            pokemon.isDynamaxed = false;
+            pokemon.isTerastallized = false;
+            pokemon.isMegaEvolved = false;
+            pokemon.megaEvolved = false;
+            pokemon.ultraBurst = false;
+            pokemon.statStages = { hp:0, attack:0, defense:0, 'special-attack':0, 'special-defense':0, speed:0 };
+            return pokemon;
+        }
+        function onlineFixedTeraType(pokemon) {
+            const names = [pokemon?.variantName, pokemon?.nameEn, pokemon?.speciesData?.name]
+                .filter(Boolean).map(v => String(v).toLowerCase());
+            const speciesId = Number(pokemon?.speciesId ?? pokemon?.speciesData?.id);
+            if (speciesId === 1024 || names.some(n => n.startsWith('terapagos'))) return 'stellar';
+            if (speciesId === 1017 || names.some(n => n.startsWith('ogerpon'))) {
+                if (names.some(n => n.includes('wellspring'))) return 'water';
+                if (names.some(n => n.includes('hearthflame'))) return 'fire';
+                if (names.some(n => n.includes('cornerstone'))) return 'rock';
+                const mask = normalizeBattleItemId(pokemon?.item || '');
+                if (mask === 'wellspring-mask') return 'water';
+                if (mask === 'hearthflame-mask') return 'fire';
+                if (mask === 'cornerstone-mask') return 'rock';
+                return 'grass';
+            }
+            return null;
+        }
+        function onlineSanitizeInitialTeam(rawTeam, settings = null) {
+            const raw = Array.isArray(rawTeam) ? rawTeam.slice(0, 6) : [];
+            const team = raw.map((entry, index) => onlineSanitizeInitialPokemon(entry, index));
+            while (team.length < 6) team.push(onlinePlaceholderPokemon(team.length));
+            // Species Clause: later duplicates become placeholders.
+            const seenSpecies = new Set();
+            team.forEach((pokemon, index) => {
+                const key = getPokemonSpeciesClauseKey(pokemon);
+                if (key && seenSpecies.has(key)) team[index] = onlinePlaceholderPokemon(index);
+                else if (key) seenSpecies.add(key);
+            });
+            // Item Clause: later duplicate held items are removed.
+            clearDuplicateHeldItems(team);
+            // Legend rule from the room settings.
+            const legendRule = settings?.legendRule === 'on' ? 'on' : 'off';
+            let restrictedCount = 0;
+            team.forEach((pokemon, index) => {
+                if (!isRestrictedOrMythicalSlot(pokemon)) return;
+                restrictedCount += 1;
+                if (legendRule === 'off' || restrictedCount > 2) team[index] = onlinePlaceholderPokemon(index);
+            });
+            return team;
+        }
+        function onlineSanitizeSettings(rawSettings, fallback) {
+            const base = (fallback && typeof fallback === 'object') ? deepClone(fallback)
+                : { difficulty:'normal', legendRule:'off', gimmickRule:'mega' };
+            if (!rawSettings || typeof rawSettings !== 'object') return base;
+            return {
+                difficulty: ['easy','normal','hard','kuroko','kuroko_plus','kuroko_pro'].includes(rawSettings.difficulty)
+                    ? rawSettings.difficulty : 'normal',
+                legendRule: rawSettings.legendRule === 'on' ? 'on' : 'off',
+                gimmickRule: ['mega','dynamax','tera'].includes(rawSettings.gimmickRule)
+                    ? rawSettings.gimmickRule : 'mega'
+            };
+        }
+        // Battle snapshots contain live form state (Mega / Dynamax / Tera),
+        // so stats are only clamped here, not recalculated.
+        function onlineSanitizeSnapshotPokemon(raw, index) {
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return onlinePlaceholderPokemon(index);
+            let pokemon;
+            try { pokemon = deepClone(raw); } catch (_) { return onlinePlaceholderPokemon(index); }
+            for (const key of ['__proto__','constructor','prototype']) delete pokemon[key];
+            pokemon.name = onlineCleanText(pokemon.name || pokemon.nameJa || pokemon.nameEn || `ポケモン${index + 1}`, 40);
+            pokemon.nameJa = onlineCleanText(pokemon.nameJa || pokemon.name, 40);
+            pokemon.nameEn = onlineCleanText(pokemon.nameEn || '', 60).toLowerCase();
+            const rawTypes = Array.isArray(pokemon.types) ? pokemon.types : [];
+            pokemon.types = [...new Set(rawTypes.filter(t => Object.prototype.hasOwnProperty.call(TYPE_NAMES, t) && t !== 'stellar'))].slice(0, 2);
+            if (!pokemon.types.length) pokemon.types = ['normal'];
+            pokemon.maxHp = Math.round(onlineClampNumber(pokemon.maxHp, 1, 2000, 100));
+            pokemon.currentHp = Math.round(onlineClampNumber(pokemon.currentHp, 0, pokemon.maxHp, pokemon.maxHp));
+            pokemon.stats = (pokemon.stats && typeof pokemon.stats === 'object') ? pokemon.stats : {};
+            pokemon.baseStats = (pokemon.baseStats && typeof pokemon.baseStats === 'object') ? pokemon.baseStats : {};
+            for (const key of ONLINE_STAT_KEYS) {
+                pokemon.stats[key] = Math.round(onlineClampNumber(pokemon.stats[key], 1, 2000, 50));
+                pokemon.baseStats[key] = Math.round(onlineClampNumber(pokemon.baseStats[key], 1, ONLINE_BASE_STAT_CAPS[key], 50));
+            }
+            pokemon.statStages = (pokemon.statStages && typeof pokemon.statStages === 'object') ? pokemon.statStages : {};
+            for (const key of [...ONLINE_STAT_KEYS, 'accuracy', 'evasion']) {
+                pokemon.statStages[key] = Math.round(onlineClampNumber(pokemon.statStages[key], -6, 6, 0));
+            }
+            const validStatus = ['burn','paralysis','poison','toxic','sleep','freeze'];
+            if (!pokemon.status || !validStatus.includes(pokemon.status.condition)) pokemon.status = null;
+            pokemon.confusionTurns = Math.round(onlineClampNumber(pokemon.confusionTurns, 0, 10, 0));
+            pokemon.substituteHp = Math.round(onlineClampNumber(pokemon.substituteHp, 0, pokemon.maxHp, 0));
+            pokemon.substituteMaxHp = Math.round(onlineClampNumber(pokemon.substituteMaxHp, 0, pokemon.maxHp, 0));
+            pokemon.level = 50;
+            pokemon.weightKg = onlineClampNumber(pokemon.weightKg, 0.1, 1000, 10);
+            const seenMoves = new Set();
+            pokemon.moves = (Array.isArray(raw.moves) ? raw.moves : [])
+                .map(entry => {
+                    const move = onlineSanitizeMove(entry);
+                    if (!move) return null;
+                    // Preserve remaining PP from the snapshot (clamped).
+                    move.pp = Math.round(onlineClampNumber(entry?.pp, 0, move.maxPp, move.maxPp));
+                    return move;
+                })
+                .filter(move => move && !seenMoves.has(move.nameEn) && seenMoves.add(move.nameEn))
+                .slice(0, 4);
+            if (!pokemon.moves.length) pokemon.moves = onlinePlaceholderPokemon(index).moves;
+            return pokemon;
+        }
+        function onlineSanitizeBattleSnapshot(state) {
+            if (!state || typeof state !== 'object') return state;
+            for (const key of ['team','enemyTeam']) {
+                const raw = Array.isArray(state[key]) ? state[key].slice(0, 6) : [];
+                state[key] = raw.map((entry, index) => onlineSanitizeSnapshotPokemon(entry, index));
+            }
+            if (state.battle && typeof state.battle === 'object') {
+                const battle = state.battle;
+                battle.turn = Math.round(onlineClampNumber(battle.turn, 0, 10000, 0));
+                battle.playerActiveIdx = Math.round(onlineClampNumber(battle.playerActiveIdx, 0, Math.max(0, state.team.length - 1), 0));
+                battle.enemyActiveIdx = Math.round(onlineClampNumber(battle.enemyActiveIdx, 0, Math.max(0, state.enemyTeam.length - 1), 0));
+            }
+            if (Array.isArray(state.logs)) {
+                state.logs = state.logs.slice(-500).map(entry => ({
+                    turn: Math.round(onlineClampNumber(entry?.turn, 0, 10000, 0)),
+                    text: onlineCleanText(entry?.text || '', 500)
+                }));
+            }
+            return state;
+        }
+        // Commit-reveal for the host action: only a salted hash is written
+        // before the guest chooses, so the guest client cannot read the
+        // host's move in plaintext. The reveal is written after the guest
+        // action is accepted, before resolution / live events.
+        function onlineCanonicalJson(value) {
+            if (value === null || typeof value !== 'object') return JSON.stringify(value);
+            if (Array.isArray(value)) return `[${value.map(onlineCanonicalJson).join(',')}]`;
+            const keys = Object.keys(value).sort();
+            return `{${keys.map(key => `${JSON.stringify(key)}:${onlineCanonicalJson(value[key])}`).join(',')}}`;
+        }
+        async function onlineCommitmentHash(payload) {
+            const text = onlineCanonicalJson(payload);
+            try {
+                if (crypto?.subtle?.digest) {
+                    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+                    return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+                }
+            } catch (_) { /* fall through to the non-cryptographic fallback */ }
+            // Fallback for non-secure contexts without crypto.subtle. The
+            // 128-bit random salt still prevents guessing the action from
+            // the commitment, but this hash is not collision resistant.
+            let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+            for (let i = 0; i < text.length; i++) {
+                const ch = text.charCodeAt(i);
+                h1 = Math.imul(h1 ^ ch, 2654435761);
+                h2 = Math.imul(h2 ^ ch, 1597334677);
+            }
+            h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+            h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+            return `fallback-${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
+        }
+        function onlineRandomSalt() {
+            const bytes = new Uint8Array(16);
+            crypto.getRandomValues(bytes);
+            return [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
+        }
+        // Guest-side audit of the host commitment. Fire-and-forget: a
+        // mismatch is surfaced in the status line but never blocks play.
+        function onlineVerifyHostCommitment(room, state) {
+            try {
+                const session = ONLINE_SESSION;
+                const turn = Number(state?.battle?.turn) || 0;
+                if (session?.role !== 'guest' || !turn) return;
+                (async () => {
+                    const firebase = await onlineGetFirebase();
+                    const snapshot = await firebase.get(firebase.ref(firebase.database,
+                        `rooms/${session.code}/turns/${turn}/hostAction`));
+                    const hostAction = snapshot.val();
+                    if (!hostAction?.commitment || !hostAction.action || !hostAction.salt) return;
+                    const expected = await onlineCommitmentHash({
+                        turn, action: hostAction.action, gimmicks: hostAction.gimmicks || {}, salt: hostAction.salt
+                    });
+                    if (expected !== hostAction.commitment) {
+                        onlineDiag('guest:host-commitment-MISMATCH', `turn=${turn}`);
+                        onlineSetRoomStatus('警告：ホストの行動が事前のコミットと一致しませんでした。');
+                    } else {
+                        onlineDiag('guest:host-commitment-ok', `turn=${turn}`);
+                    }
+                })().catch(error => onlineDiag('guest:host-commitment-check-ERROR', error?.message || error));
+            } catch (_) { /* verification must never break snapshot application */ }
+        }
+
         function onlineParseFirebaseConfig(rawText) {
             let raw = String(rawText || '').trim();
             if (!raw) throw new Error('先にFirebase設定を入力してください。');
@@ -14959,6 +15352,7 @@
             }
             const newEntries = hadInitialSnapshot ? incomingLogs.slice(overlap) : [];
             onlineDiag('snapshot:apply', `version=${state.version}, hostTurn=${state.battle?.turn}, newLogs=${newEntries.length}`);
+            onlineSanitizeBattleSnapshot(state);
             ONLINE_SESSION.applyingSnapshot = true;
 
             // Keep an authoritative copy of the arriving final state. The guest's
@@ -14979,11 +15373,13 @@
             }
             AppState.team = finalPlayerTeam;
             AppState.enemyTeam = finalEnemyTeam;
-            AppState.enemyRosterForDisplay = onlineDisplayRoster(room?.teams?.host || state.team || [], true);
+            AppState.enemyRosterForDisplay = onlineDisplayRoster(room?.teams?.host ? onlineSanitizeInitialTeam(room.teams.host, AppState.battleSettings) : (state.team || []), true);
             AppState.battle = onlineFlipBattleForGuest(state.battle);
-            AppState.battleSettings = deepClone(room?.settings || AppState.battleSettings);
+            AppState.battleSettings = onlineSanitizeSettings(room?.settings, AppState.battleSettings);
             AppState.runtimeDifficulty = 'normal';
-            AppState.builderTeamSnapshot = deepClone(room?.teams?.guest || AppState.team);
+            AppState.builderTeamSnapshot = room?.teams?.guest
+                ? onlineSanitizeInitialTeam(room.teams.guest, AppState.battleSettings)
+                : deepClone(AppState.team);
             AppState.previewSelectedPlayer = [];
             AppState.previewSelectedEnemy = [];
             if (Array.isArray(state.logs)) {
@@ -15019,9 +15415,11 @@
             AppState.team = deepClone(state.enemyTeam || []);
             AppState.enemyTeam = deepClone(state.team || []);
             AppState.battle = onlineFlipBattleForGuest(state.battle);
-            AppState.battleSettings = deepClone(room?.settings || AppState.battleSettings);
+            AppState.battleSettings = onlineSanitizeSettings(room?.settings, AppState.battleSettings);
             AppState.runtimeDifficulty = 'normal';
-            AppState.builderTeamSnapshot = deepClone(room?.teams?.guest || AppState.team);
+            AppState.builderTeamSnapshot = room?.teams?.guest
+                ? onlineSanitizeInitialTeam(room.teams.guest, AppState.battleSettings)
+                : deepClone(AppState.team);
             ONLINE_SESSION.lastSnapshotVersion = Math.max(Number(ONLINE_SESSION.lastSnapshotVersion) || 0, Number(state.version) || 0);
             ONLINE_SESSION.hasInitialSnapshot = true;
             ONLINE_SESSION.lastLogCount = incomingLogs.length;
@@ -15050,6 +15448,7 @@
                 onlineSetRoomStatus(`対戦中：ターン ${Number(battle.turn) || 0}`);
             }
             onlineRenderEndState();
+            if (!state.partial) onlineVerifyHostCommitment(room, state);
             if (!state.partial && Number(ONLINE_SESSION.liveEventTurn) === Number(state.battle?.turn)) {
                 onlineDiag('guest:live-stream-complete', `turn=${state.battle?.turn}, events=${ONLINE_SESSION.liveEventCount}`);
                 onlineStopLiveEventListener();
@@ -15175,13 +15574,14 @@
 
             if (room.meta?.phase === 'preview' && ONLINE_SESSION.localPhase !== 'preview' && room.teams?.host && room.teams?.guest) {
                 document.getElementById('onlineModal')?.classList.add('hidden');
-                const own = isHost ? room.teams.host : room.teams.guest;
-                const foe = isHost ? room.teams.guest : room.teams.host;
-                AppState.team = deepClone(own);
-                AppState.enemyTeam = deepClone(foe);
+                const settings = onlineSanitizeSettings(room.settings, AppState.battleSettings);
+                const own = onlineSanitizeInitialTeam(isHost ? room.teams.host : room.teams.guest, settings);
+                const foe = onlineSanitizeInitialTeam(isHost ? room.teams.guest : room.teams.host, settings);
+                AppState.team = own;
+                AppState.enemyTeam = foe;
                 AppState.enemyRosterForDisplay = onlineDisplayRoster(foe);
                 AppState.builderTeamSnapshot = deepClone(own);
-                AppState.battleSettings = deepClone(room.settings || AppState.battleSettings);
+                AppState.battleSettings = settings;
                 AppState.runtimeDifficulty = 'normal';
                 ONLINE_SESSION.localPhase = 'preview';
                 onlineSetRoomStatus('両者の構築が登録されました。3匹を選出してください。');
@@ -15448,8 +15848,17 @@
             ONLINE_SESSION.liveEventWritePromises = [];
             ONLINE_SESSION.liveEventWriteError = null;
             ONLINE_SESSION.lastLiveStateSignature = null;
-            await firebase.set(firebase.ref(firebase.database, `${turnRoot}/hostAction`), onlineCleanForDatabase({turn, action:hostAction, gimmicks}));
-            onlineDiag('host:hostAction-written', `turn=${turn}`);
+            // Commit-reveal: publish only a salted hash of the host action
+            // before the guest chooses. The plaintext action, gimmicks and
+            // salt stay in host memory until the guest action is accepted,
+            // so a modified guest client cannot read the host's move from
+            // the database in advance. Live events are appended under
+            // hostAction/liveEvents after the reveal, as before.
+            const hostSalt = onlineRandomSalt();
+            const hostCommitment = await onlineCommitmentHash({turn, action:hostAction, gimmicks, salt:hostSalt});
+            await firebase.set(firebase.ref(firebase.database, `${turnRoot}/hostAction`),
+                onlineCleanForDatabase({turn, committed:true, commitment:hostCommitment, committedAt:Date.now()}));
+            onlineDiag('host:hostAction-committed', `turn=${turn}`);
             await firebase.update(firebase.ref(firebase.database, onlineRoomPath('meta')), {awaitingTurn:turn, actionStatus:'waiting-guest'});
             onlineDiag('host:awaiting-guest', `turn=${turn}`);
             onlineSetRoomStatus(`ターン ${turn}：友だちの行動を待っています。`);
@@ -15467,15 +15876,28 @@
                     if (ONLINE_SESSION === waitingSession) waitingSession.hostTurnWaiting = false;
                     fn(value);
                 };
+                let revealing = false;
                 const accept = value => {
-                    if (!value) return;
+                    if (!value || revealing) return;
                     onlineDiag('host:guestAction-seen', `payloadTurn=${value.turn}, expected=${turn}, action=${value.action?.type}`);
                     if (Number(value.turn) === Number(turn) && value.action
                         && ['move','switch'].includes(value.action.type)) {
+                        revealing = true;
                         onlineDiag('host:guestAction-accepted', `turn=${turn}`);
                         firebase.update(firebase.ref(firebase.database, onlineRoomPath('meta')),
                             {actionStatus:'processing', processingTurn:Number(turn)}).catch(error => onlineDiag('host:processing-status-ERROR', error?.message || error));
-                        finish(resolve, value);
+                        // Reveal the committed host action now that both sides
+                        // have chosen. update() (not set()) preserves the
+                        // liveEvents child path used during resolution. A
+                        // failed reveal must not stall the battle: the host
+                        // still resolves with the committed action.
+                        const revealWrite = firebase.update(firebase.ref(firebase.database, `${turnRoot}/hostAction`),
+                            onlineCleanForDatabase({turn, action:hostAction, gimmicks, salt:hostSalt, revealedAt:Date.now()}))
+                            .then(() => onlineDiag('host:hostAction-revealed', `turn=${turn}`))
+                            .catch(error => onlineDiag('host:hostAction-reveal-ERROR', error?.message || error));
+                        // Never let a hung reveal write stall the battle.
+                        Promise.race([revealWrite, new Promise(done => setTimeout(done, 3000))])
+                            .finally(() => finish(resolve, value));
                     }
                 };
                 timer = setTimeout(() => finish(reject, new Error('友だちからの行動が届きませんでした。接続を確認してください。')), 180000);
@@ -15660,8 +16082,9 @@
             if (phase === 'battle' && (!existingGuest?.uid || existingGuest.uid !== uid || !roomData.teams.guest || !roomData.state)) {
                 throw new Error('対戦中のルームには、前回参加した同じブラウザアカウントからのみ再接続できます。');
             }
+            const roomSettings = onlineSanitizeSettings(roomData.settings, AppState.battleSettings);
             const team = (phase === 'battle' || (phase === 'preview' && existingGuest?.uid === uid && Array.isArray(roomData.teams.guest)))
-                ? deepClone(roomData.teams.guest) : onlineGetFullLocalTeam();
+                ? onlineSanitizeInitialTeam(roomData.teams.guest, roomSettings) : onlineGetFullLocalTeam();
             const rule = roomData.settings?.legendRule || 'off';
             if (phase !== 'battle' && rule === 'off' && team.some(p => isRestrictedLegendaryPokemon(p) || !!p.isMythical || !!p.speciesData?.is_mythical))
                 throw new Error('ホストのルールは「禁止伝説・幻なし」です。構築を変更してください。');
@@ -15671,7 +16094,7 @@
             await firebase.onDisconnect(guestRef).update({online:false,disconnectedAt:Date.now()});
             await firebase.update(guestRef, {uid,name:'ゲスト',online:true,lastSeen:Date.now()});
             if (phase !== 'battle') {
-                AppState.battleSettings = deepClone(roomData.settings || AppState.battleSettings);
+                AppState.battleSettings = roomSettings;
                 await firebase.set(firebase.ref(firebase.database, `rooms/${code}/teams/guest`), team);
             }
             ONLINE_SESSION = {
@@ -17037,7 +17460,7 @@
             }
             const specialAttackBefore = Number(defender?.statStages?.['special-attack']) || 0;
             await _applySecondaryBeforeGroundThunderWave(attacker, defender, move, defDom, attDom);
-            if (move?.nameEn === 'snarl' && defender && defender.currentHp > 0
+            if (move?.nameEn === 'snarl' && normalizeBattleAbilityId(attacker?.ability) !== 'sheer-force' && defender && defender.currentHp > 0
                 && normalizeBattleItemId(defender.item) !== 'covert-cloak'
                 && normalizeBattleAbilityId(defender.ability) !== 'shield-dust'
                 && !(normalizeBattleAbilityId(defender.ability) === 'soundproof'
@@ -19367,7 +19790,7 @@
             const moveJa = String(move?.name || '').replace(/[\s　]/g, '');
             const isLiquidation = ['liquidation', 'aqua-break', 'aquabreak'].includes(moveEn)
                 || moveJa === 'アクアブレイク';
-            if (!isLiquidation) {
+            if (!isLiquidation || normalizeBattleAbilityId(attacker?.ability) === 'sheer-force') {
                 return await __applyMoveSecondaryBeforeLiquidationFix(attacker, defender, move, defDom, attDom);
             }
             if (!attacker || !defender) return;
@@ -19443,7 +19866,7 @@
                         || (targetAbility === 'leaf-guard' && ['sun','primal-sun'].includes(effectiveWeather))));
             try {
                 if (bypassedAbility) defender.ability = 'none';
-                if (applyStatus(defender, 'poison', attacker.name)) {
+                if (applyStatus(defender, 'poison', attacker.name, { attacker })) {
                     logMsg(`${defender.name} は ${attacker.name} の どくしゅで どくになった！`);
                     return true;
                 }
@@ -20233,13 +20656,17 @@
             if (!state || !Array.isArray(state.team) || !Array.isArray(state.enemyTeam) || !state.battle) {
                 throw new Error('保存された対戦状態が不完全なため、ホストを復帰できません。');
             }
+            onlineSanitizeBattleSnapshot(state);
             AppState.team = deepClone(state.team);
             AppState.enemyTeam = deepClone(state.enemyTeam);
             AppState.battle = deepClone(state.battle);
-            AppState.battleSettings = deepClone(room.settings || AppState.battleSettings);
+            AppState.battleSettings = onlineSanitizeSettings(room.settings, AppState.battleSettings);
             AppState.runtimeDifficulty = 'normal';
-            AppState.builderTeamSnapshot = deepClone(room.teams?.host || AppState.team);
-            AppState.enemyRosterForDisplay = onlineDisplayRoster(room.teams?.guest || state.enemyTeam);
+            AppState.builderTeamSnapshot = room.teams?.host
+                ? onlineSanitizeInitialTeam(room.teams.host, AppState.battleSettings)
+                : deepClone(AppState.team);
+            AppState.enemyRosterForDisplay = onlineDisplayRoster(room.teams?.guest
+                ? onlineSanitizeInitialTeam(room.teams.guest, AppState.battleSettings) : state.enemyTeam);
             AppState.previewSelectedPlayer = [];
             AppState.previewSelectedEnemy = [];
             battleLogEntries.length = 0;
@@ -20335,13 +20762,16 @@
                     session.localPhase = 'battle';
                 }
             } else {
-                const own = room.teams[hint.role];
-                const foe = room.teams[hint.role === 'host' ? 'guest' : 'host'] || [];
-                AppState.team = deepClone(own);
-                AppState.enemyTeam = deepClone(foe);
+                const settings = onlineSanitizeSettings(room.settings, AppState.battleSettings);
+                const own = onlineSanitizeInitialTeam(room.teams[hint.role], settings);
+                const rawFoe = room.teams[hint.role === 'host' ? 'guest' : 'host'];
+                const foe = Array.isArray(rawFoe) && rawFoe.length
+                    ? onlineSanitizeInitialTeam(rawFoe, settings) : [];
+                AppState.team = own;
+                AppState.enemyTeam = foe;
                 AppState.enemyRosterForDisplay = onlineDisplayRoster(foe);
                 AppState.builderTeamSnapshot = deepClone(own);
-                AppState.battleSettings = deepClone(room.settings || AppState.battleSettings);
+                AppState.battleSettings = settings;
                 AppState.runtimeDifficulty = 'normal';
                 if (room.meta.phase === 'preview') {
                     AppState.previewSelectedPlayer = [...(room.selections?.[hint.role] || [])];
@@ -20452,6 +20882,348 @@
                 attacker._choiceLockedMove = null;
             }
             return result;
+        };
+
+
+        // ================================================================
+        // Phase 4 final layer: status immunity with attacker/move context,
+        // powder / sound / bullet immunity, Serene Grace / Sheer Force,
+        // infatuation, and small confirmed mechanics (Stall, Iron Ball,
+        // Surge Surfer, Quick Feet + paralysis, Eviolite, fixed Tera
+        // types, Ultra Burst exclusivity, G-Max Steelsurge spikes).
+        // Kuroko's omniscience is intentionally unchanged.
+        // ================================================================
+        const PHASE4_POWDER_MOVES = new Set([
+            'sleep-powder','stun-spore','poison-powder','spore','cotton-spore',
+            'powder','rage-powder','magic-powder'
+        ]);
+        const PHASE4_BULLET_MOVES = new Set([
+            'acid-spray','aura-sphere','barrage','bullet-seed','egg-bomb',
+            'electro-ball','energy-ball','focus-blast','gyro-ball','ice-ball',
+            'magnet-bomb','mist-ball','mud-bomb','octazooka','pollen-puff',
+            'pyro-ball','rock-wrecker','seed-bomb','shadow-ball','sludge-bomb',
+            'weather-ball','zap-cannon'
+        ]);
+        const PHASE4_SOUND_MOVES = new Set([
+            'boomburst','bug-buzz','chatter','clangorous-soul','clangorous-soulblaze',
+            'clanging-scales','confide','disarming-voice','echoed-voice','eerie-spell',
+            'grass-whistle','growl','heal-bell','howl','hyper-voice','metal-sound',
+            'noble-roar','overdrive','parting-shot','perish-song','psychic-noise',
+            'relic-song','roar','round','screech','sing','snarl','snore',
+            'sparkling-aria','supersonic','torch-song','uproar'
+        ]);
+        function phase4MoveId(move) {
+            return String(move?.nameEn || '').trim().toLowerCase().replace(/[_\\s]+/g, '-');
+        }
+        function phase4IsSoundMove(move) {
+            return !!move && (move.isSound === true || PHASE4_SOUND_MOVES.has(phase4MoveId(move)));
+        }
+        // True when the defender's ability is ignored for this interaction:
+        // Mold Breaker / Teravolt / Turboblaze attacker, Neutralizing Gas
+        // on the field, or an ability-ignoring move.
+        function phase4DefenderAbilityIgnored(defender, attacker, move) {
+            if (!defender) return false;
+            if (['sunsteel-strike','moongeist-beam'].includes(phase4MoveId(move))) return true;
+            return isAbilitySuppressed(defender, attacker || null);
+        }
+        function phase4AttackerHasCorrosion(attacker) {
+            return !!attacker
+                && normalizeBattleAbilityId(attacker.ability) === 'corrosion'
+                && !isDisabledByNeutralizingGas(attacker);
+        }
+
+        // Bulletproof / Soundproof: damaging moves become fully ineffective.
+        const _getTypeMultiplierPhase4Base = getTypeMultiplier;
+        getTypeMultiplier = function(moveType, defender, attacker = null, move = null) {
+            if (defender && move && !phase4DefenderAbilityIgnored(defender, attacker, move)) {
+                const ability = normalizeBattleAbilityId(defender.ability);
+                if (ability === 'bulletproof' && PHASE4_BULLET_MOVES.has(phase4MoveId(move))) return 0;
+                if (ability === 'soundproof' && phase4IsSoundMove(move)) return 0;
+            }
+            return _getTypeMultiplierPhase4Base(moveType, defender, attacker, move);
+        };
+
+        // Status immunity, centralized with attacker/move context.
+        // Fixes: Corrosion direction (attacker's Corrosion pierces Poison/
+        // Steel type immunity; the target's own Corrosion does not),
+        // Water Veil burn immunity, Sweet Veil only prevents sleep, and
+        // Mold Breaker-type attackers bypass immunity abilities.
+        const _statusImmunityPhase4Base = statusImmunity;
+        statusImmunity = function(pokemon, status, attacker = null, move = null) {
+            if (!pokemon) return null;
+            const ability = normalizeBattleAbilityId(pokemon.ability);
+            const abilityIgnored = phase4DefenderAbilityIgnored(pokemon, attacker, move);
+            if ((status === 'poison' || status === 'toxic')
+                && (pokemon.types || []).some(t => t === 'poison' || t === 'steel')
+                && !phase4AttackerHasCorrosion(attacker)) {
+                return 'type';
+            }
+            if (!abilityIgnored) {
+                if (status === 'burn' && ability === 'water-veil') return 'ability';
+                if (status === 'sleep' && ability === 'sweet-veil') return 'ability';
+            }
+            // Delegate with temporary adjustments so the legacy layers see
+            // the same context: suppressed ability removed, Sweet Veil
+            // neutralized for non-sleep status, and Poison/Steel types
+            // removed when the attacker's Corrosion pierces them.
+            const originalAbility = pokemon.ability;
+            const originalTypes = pokemon.types;
+            let adjusted = false;
+            try {
+                if (abilityIgnored || (ability === 'sweet-veil' && status !== 'sleep')) {
+                    pokemon.ability = 'none';
+                    adjusted = true;
+                }
+                if ((status === 'poison' || status === 'toxic') && phase4AttackerHasCorrosion(attacker)) {
+                    pokemon.types = (pokemon.types || []).filter(t => t !== 'poison' && t !== 'steel');
+                    if (!pokemon.types.length) pokemon.types = ['normal'];
+                    adjusted = true;
+                }
+                return _statusImmunityPhase4Base(pokemon, status);
+            } finally {
+                if (adjusted) {
+                    pokemon.ability = originalAbility;
+                    pokemon.types = originalTypes;
+                }
+            }
+        };
+
+        const _applyStatusPhase4Base = applyStatus;
+        applyStatus = function(pokemon, status, source = '', context = null) {
+            const attacker = context?.attacker
+                || (source && typeof source === 'object' ? source : null);
+            const move = context?.move || null;
+            if (!pokemon || !attacker) return _applyStatusPhase4Base(pokemon, status, source);
+            if (statusImmunity(pokemon, status, attacker, move)) return false;
+            // The inner layers call statusImmunity without context, so apply
+            // the same temporary adjustments while they run.
+            const ability = normalizeBattleAbilityId(pokemon.ability);
+            const originalAbility = pokemon.ability;
+            const originalTypes = pokemon.types;
+            let adjusted = false;
+            try {
+                if (phase4DefenderAbilityIgnored(pokemon, attacker, move)
+                    || (ability === 'sweet-veil' && status !== 'sleep')) {
+                    pokemon.ability = 'none';
+                    adjusted = true;
+                }
+                if ((status === 'poison' || status === 'toxic') && phase4AttackerHasCorrosion(attacker)) {
+                    pokemon.types = (pokemon.types || []).filter(t => t !== 'poison' && t !== 'steel');
+                    if (!pokemon.types.length) pokemon.types = ['normal'];
+                    adjusted = true;
+                }
+                return _applyStatusPhase4Base(pokemon, status, source);
+            } finally {
+                if (adjusted) {
+                    pokemon.ability = originalAbility;
+                    pokemon.types = originalTypes;
+                }
+            }
+        };
+
+        // Secondary effects: powder/sound status immunity, Attract,
+        // Serene Grace (double secondary chances), Sheer Force (remove
+        // secondary effects; the 1.3x power boost already exists).
+        const _applyMoveSecondaryPhase4Base = applyMoveSecondaryEffects;
+        applyMoveSecondaryEffects = async function(attacker, defender, move, defDom, attDom) {
+            if (!attacker || !defender || !move) {
+                return _applyMoveSecondaryPhase4Base(attacker, defender, move, defDom, attDom);
+            }
+            const moveId = phase4MoveId(move);
+            const isStatusMove = move.damage_class === 'status' || Number(move.power || 0) <= 0;
+            const defenderAbility = normalizeBattleAbilityId(defender.ability);
+            const abilityIgnored = phase4DefenderAbilityIgnored(defender, attacker, move);
+
+            if (isStatusMove && PHASE4_POWDER_MOVES.has(moveId)) {
+                const powderImmune = (defender.types || []).includes('grass')
+                    || normalizeBattleItemId(defender.item) === 'safety-goggles'
+                    || (!abilityIgnored && defenderAbility === 'overcoat');
+                if (powderImmune) {
+                    logMsg(`${defender.name} には ${move.name}が きかない！`);
+                    await sleep(450);
+                    return;
+                }
+            }
+            if (isStatusMove && phase4IsSoundMove(move) && !abilityIgnored && defenderAbility === 'soundproof') {
+                logMsg(`${defender.name} には ${move.name}が きかない！`);
+                await sleep(450);
+                return;
+            }
+
+            if (moveId === 'attract') {
+                const resolution = attacker._lastMoveResolution || {};
+                if (resolution.hit === true && !resolution.blocked && !resolution.missed
+                    && !resolution.interrupted && !resolution.immune
+                    && defender.currentHp > 0 && !defender.infatuated) {
+                    const gendersKnown = attacker.gender && defender.gender
+                        && attacker.gender !== 'genderless' && defender.gender !== 'genderless';
+                    const blocked = !abilityIgnored && ['oblivious','aroma-veil'].includes(defenderAbility);
+                    if (gendersKnown && attacker.gender !== defender.gender && !blocked) {
+                        defender.infatuated = true;
+                        defender._infatuatedWith = attacker;
+                        logMsg(`${defender.name} は ${attacker.name}に メロメロに なった！`);
+                        await sleep(500);
+                    } else {
+                        logMsg('しかし うまく きまらなかった！');
+                        await sleep(450);
+                    }
+                }
+                return;
+            }
+
+            const attackerAbility = normalizeBattleAbilityId(attacker.ability);
+            const attackerAbilityActive = !isDisabledByNeutralizingGas(attacker);
+            if (!isStatusMove && attackerAbilityActive && attackerAbility === 'sheer-force') {
+                return _applyMoveSecondaryPhase4Base(attacker, defender, {
+                    ...move, ailment:null, ailment_chance:0, flinch_chance:0,
+                    stat_changes:[], stat_chance:0
+                }, defDom, attDom);
+            }
+            if (!isStatusMove && attackerAbilityActive && attackerAbility === 'serene-grace') {
+                const doubled = { ...move };
+                for (const key of ['ailment_chance','flinch_chance','stat_chance']) {
+                    const chance = Number(move[key]);
+                    if (Number.isFinite(chance) && chance > 0) doubled[key] = Math.min(100, chance * 2);
+                }
+                return _applyMoveSecondaryPhase4Base(attacker, defender, doubled, defDom, attDom);
+            }
+            return _applyMoveSecondaryPhase4Base(attacker, defender, move, defDom, attDom);
+        };
+
+        // Infatuation: 50% chance to be unable to act. Checked after the
+        // existing sleep/freeze/paralysis/flinch/confusion handling.
+        const _handlePokemonCanActPhase4Base = handlePokemonCanAct;
+        handlePokemonCanAct = function(pokemon, selectedMove = null) {
+            const result = _handlePokemonCanActPhase4Base(pokemon, selectedMove);
+            if (!result?.canAct || !pokemon?.infatuated) return result;
+            const partner = pokemon._infatuatedWith;
+            const partnerActive = partner
+                && (AppState.team?.[AppState.battle.playerActiveIdx] === partner
+                    || AppState.enemyTeam?.[AppState.battle.enemyActiveIdx] === partner)
+                && partner.currentHp > 0;
+            if (!partnerActive) {
+                pokemon.infatuated = false;
+                pokemon._infatuatedWith = null;
+                return result;
+            }
+            logMsg(`${pokemon.name} は メロメロだ！`);
+            if (Math.random() < 0.5) {
+                return { canAct:false, message:`${pokemon.name} は メロメロで うごけない！` };
+            }
+            return result;
+        };
+
+        // Gender is not selectable in the builder; assign it once per
+        // Pokemon at battle preparation so Attract / Cute Charm can work.
+        // Approximation: 50:50 ratio, common genderless species and
+        // restricted legendaries/mythicals are genderless.
+        const PHASE4_GENDERLESS_SPECIES = new Set([
+            'magnemite','magneton','magnezone','voltorb','electrode','starmie',
+            'porygon','porygon2','porygon-z','ditto','shedinja','lunatone','solrock',
+            'baltoy','claydol','beldum','metang','metagross','bronzor','bronzong',
+            'rotom','klink','klang','klinklang','cryogonal','golett','golurk',
+            'carbink','minior','dhelmise','sinistea','polteageist','falinks',
+            'pincurchin','snom','frosmoth','eiscue','indeedee','morpeko','dreepy',
+            'drakloak','dragapult','enamorus','ogerpon','terapagos','pecharunt'
+        ]);
+        const _prepareTeamForBattlePhase4Base = prepareTeamForBattle;
+        prepareTeamForBattle = function(team) {
+            const result = _prepareTeamForBattlePhase4Base(team);
+            for (const pokemon of team || []) {
+                if (!pokemon) continue;
+                pokemon.infatuated = false;
+                pokemon._infatuatedWith = null;
+                if (!['male','female','genderless'].includes(pokemon.gender)) {
+                    const species = String(pokemon.speciesData?.name || pokemon.nameEn || '')
+                        .toLowerCase().replace(/-(alola|galar|hisui|paldea|mega.*|gmax.*)$/, '');
+                    pokemon.gender = (PHASE4_GENDERLESS_SPECIES.has(species)
+                        || pokemon.isMythical || pokemon.speciesData?.is_mythical
+                        || (typeof isRestrictedLegendaryPokemon === 'function' && isRestrictedLegendaryPokemon(pokemon)))
+                        ? 'genderless'
+                        : (Math.random() < 0.5 ? 'male' : 'female');
+                }
+            }
+            return result;
+        };
+
+        // Speed / defense item-ability fixes on top of the integer floor.
+        const _getBattleStatPhase4Base = getBattleStat;
+        getBattleStat = function(pokemon, stat) {
+            let value = _getBattleStatPhase4Base(pokemon, stat);
+            if (!pokemon || !Number.isFinite(value)) return value;
+            const ability = normalizeBattleAbilityId(pokemon.ability);
+            const abilityActive = !isDisabledByNeutralizingGas(pokemon);
+            if (stat === 'speed' && abilityActive) {
+                // Surge Surfer doubles Speed on Electric Terrain.
+                if (ability === 'surge-surfer' && AppState.battle.terrain?.type === 'electric') value *= 2;
+                // Quick Feet ignores the paralysis Speed drop: the legacy
+                // layers apply 0.5 (paralysis) x 1.5 (Quick Feet) = 0.75;
+                // the correct net is 1.5, so double the result.
+                if (ability === 'quick-feet' && pokemon.status?.condition === 'paralysis') value *= 2;
+            }
+            // Eviolite only benefits Pokemon that can still evolve. Old
+            // teams without canEvolve keep the legacy behavior.
+            if ((stat === 'defense' || stat === 'special-defense')
+                && normalizeBattleItemId(pokemon.item) === 'eviolite'
+                && pokemon.canEvolve === false) {
+                value = Math.max(1, Math.floor(value / 1.5));
+            }
+            return Math.max(1, Math.floor(value));
+        };
+
+        // Stall moves last within its priority bracket; Iron Ball only
+        // halves Speed (it does not also delay within the bracket).
+        const _getSamePriorityBoostPhase4Base = getSamePriorityBoost;
+        getSamePriorityBoost = function(pokemon, move) {
+            let boost = _getSamePriorityBoostPhase4Base(pokemon, move);
+            if (!pokemon) return boost;
+            if (normalizeBattleItemId(pokemon.item) === 'iron-ball') boost += 1;
+            if (normalizeBattleAbilityId(pokemon.ability) === 'stall'
+                && !isDisabledByNeutralizingGas(pokemon)) boost -= 1;
+            return boost;
+        };
+
+        // Ogerpon / Terapagos Tera types are fixed by form.
+        const _getConfiguredTeraTypePhase4Base = getConfiguredTeraType;
+        getConfiguredTeraType = function(pokemon) {
+            const fixed = (typeof onlineFixedTeraType === 'function') ? onlineFixedTeraType(pokemon) : null;
+            return fixed || _getConfiguredTeraTypePhase4Base(pokemon);
+        };
+
+        // Ultra Burst belongs to the Mega gimmick rule; it is not
+        // available alongside Dynamax / Terastallization rules.
+        const _canUltraBurstPhase4Base = canUltraBurst;
+        canUltraBurst = function(pokemon) {
+            if (typeof currentGimmickRule === 'function' && currentGimmickRule() !== 'mega') return false;
+            return _canUltraBurstPhase4Base(pokemon);
+        };
+
+        // G-Max Steelsurge steel spikes: Steel-type Stealth Rock analogue.
+        const _applyEntryHazardsPhase4Base = applyEntryHazards;
+        applyEntryHazards = async function(side) {
+            await _applyEntryHazardsPhase4Base(side);
+            const isPlayer = side === 'player';
+            const pokemon = isPlayer
+                ? AppState.team?.[AppState.battle.playerActiveIdx]
+                : AppState.enemyTeam?.[AppState.battle.enemyActiveIdx];
+            const hazards = isPlayer ? AppState.battle.hazards?.player : AppState.battle.hazards?.enemy;
+            if (!pokemon || pokemon.currentHp <= 0 || !hazards?.steelSpikes) return;
+            if (normalizeBattleItemId(pokemon.item) === 'heavy-duty-boots') return;
+            if (normalizeBattleAbilityId(pokemon.ability) === 'magic-guard'
+                && !isDisabledByNeutralizingGas(pokemon)) return;
+            const mult = getTypeMultiplier('steel', pokemon);
+            if (mult <= 0) return;
+            const damage = Math.max(1, Math.floor(pokemon.maxHp * mult / 8));
+            pokemon.currentHp = Math.max(0, pokemon.currentHp - damage);
+            updateHpBar(pokemon, isPlayer ? DOM.battle.player : DOM.battle.enemy);
+            logMsg(`${pokemon.name} は はがねのとげで ${damage} ダメージ！`);
+            await sleep(450);
+        };
+        const _formatBattleFieldSidePhase4Base = formatBattleFieldSide;
+        formatBattleFieldSide = function(side) {
+            const text = _formatBattleFieldSidePhase4Base(side);
+            if (!AppState.battle.hazards?.[side]?.steelSpikes) return text;
+            return text === 'なし' ? 'はがねのとげ' : `はがねのとげ / ${text}`;
         };
 
 </script>
