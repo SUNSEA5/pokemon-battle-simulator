@@ -592,9 +592,9 @@
                             </div>
                             <button id="btnOpenBattleLog" type="button" class="bg-slate-600 hover:bg-slate-500 text-white text-xs px-2 py-1 rounded border border-slate-400">対戦ログ</button>
                             <button id="btnMegaEvolve" class="hidden bg-purple-600 text-white text-xs px-2 py-1 rounded animate-pulse border border-purple-400">メガシンカ</button>
-                            <button id="btnDynamax" class="hidden bg-red-600 text-white text-xs px-2 py-1 rounded border border-red-300">ダイマックス</button>
-                            <button id="btnTerastallize" class="hidden bg-cyan-600 text-white text-xs px-2 py-1 rounded border border-cyan-300">テラスタル</button>
-                            <button id="btnUltraBurst" class="hidden bg-amber-500 hover:bg-amber-400 text-white text-xs px-2 py-1 rounded border border-amber-200">ウルトラバースト</button>
+                            <button id="btnDynamax" class="hidden bg-red-600 text-white text-xs px-2 py-1 rounded border border-red-300 disabled:opacity-50 disabled:cursor-not-allowed">ダイマックス</button>
+                            <button id="btnTerastallize" class="hidden bg-cyan-600 text-white text-xs px-2 py-1 rounded border border-cyan-300 disabled:opacity-50 disabled:cursor-not-allowed">テラスタル</button>
+                            <button id="btnUltraBurst" class="hidden bg-amber-500 hover:bg-amber-400 text-white text-xs px-2 py-1 rounded border border-amber-200 disabled:opacity-50 disabled:cursor-not-allowed">ウルトラバースト</button>
                         </div>
                         <div class="grid grid-cols-2 gap-2 flex-grow" id="movesContainer">
                             <!-- Moves generated here -->
@@ -1150,7 +1150,7 @@
                 grass:    { weak:['water','ground','rock'], resist:['fire','grass','poison','flying','bug','dragon','steel'] },
                 ice:      { weak:['grass','ground','flying','dragon'], resist:['fire','water','ice','steel'] },
                 fighting:{ weak:['normal','ice','rock','dark','steel'], resist:['poison','flying','psychic','bug','fairy'], immune:['ghost'] },
-                poison:   { weak:['grass','fairy'], resist:['poison','ground','rock'], immune:['steel'] },
+                poison:   { weak:['grass','fairy'], resist:['poison','ground','rock','ghost'], immune:['steel'] },
                 ground:   { weak:['fire','electric','poison','rock','steel'], resist:['grass','bug'], immune:['flying'] },
                 flying:   { weak:['grass','fighting','bug'], resist:['electric','rock','steel'] },
                 psychic:  { weak:['fighting','poison'], resist:['psychic','steel'], immune:['dark'] },
@@ -1227,22 +1227,81 @@
             });
         }
 
+        // The browser can close an IndexedDB connection at any time (another
+        // tab upgrading/deleting the database, storage pressure, bfcache).
+        // The cached promise must never keep handing out that dead connection:
+        // every later db.transaction() then throws "The database connection
+        // is closing" and all saves fail until reload, while the localStorage
+        // emergency draft still restores the editing team.
+        function invalidateTeamStorageConnection() {
+            teamStorageDbPromise = null;
+            teamStorageMigrationPromise = null;
+        }
+
+        function isTeamStorageConnectionClosingError(error) {
+            return error?.name === 'InvalidStateError'
+                || /connection is closing|database connection/i.test(String(error?.message || error || ''));
+        }
+
+        // User-facing storage errors are always concise Japanese; raw browser
+        // error text (English) stays in the console only.
+        function describeTeamStorageError(error) {
+            const message = String(error?.message || error || '');
+            if (/[ぁ-んァ-ヶ一-龠]/.test(message)) return message;
+            if (error?.name === 'QuotaExceededError') return 'ブラウザの保存容量が不足しています。不要な保存データを削除してください。';
+            return '保存データベースに接続できませんでした。少し待ってからもう一度お試しください。';
+        }
+
         function openTeamStorageDatabase() {
             if (teamStorageDbPromise) return teamStorageDbPromise;
-            teamStorageDbPromise = new Promise((resolve, reject) => {
+            const promise = new Promise((resolve, reject) => {
                 if (!('indexedDB' in window)) {
-                    reject(new Error('このブラウザではIndexedDBを利用できません。'));
+                    reject(new Error('このブラウザでは保存機能を利用できません。'));
                     return;
                 }
+                let settled = false;
                 const request = indexedDB.open(TEAM_STORAGE_DB_NAME, TEAM_STORAGE_DB_VERSION);
                 request.onupgradeneeded = () => {
                     const db = request.result;
                     if (!db.objectStoreNames.contains('teams')) db.createObjectStore('teams', { keyPath: 'id' });
                     if (!db.objectStoreNames.contains('drafts')) db.createObjectStore('drafts', { keyPath: 'id' });
                 };
-                request.onsuccess = () => resolve(request.result);
-                request.onerror = () => reject(request.error || new Error('保存データベースを開けませんでした。'));
-                request.onblocked = () => reject(new Error('別のタブが保存データベースの更新を妨げています。ほかのタブを閉じて再読み込みしてください。'));
+                request.onsuccess = () => {
+                    const db = request.result;
+                    if (settled) {
+                        // Blocked earlier and already reported; do not leak an
+                        // orphan connection that blocks future upgrades.
+                        try { db.close(); } catch (_) {}
+                        return;
+                    }
+                    settled = true;
+                    // Drop the cache as soon as this connection closes so the
+                    // next operation reopens instead of reusing a dead handle.
+                    const dropIfCurrent = () => {
+                        if (teamStorageDbPromise === promise) invalidateTeamStorageConnection();
+                    };
+                    db.onclose = dropIfCurrent;
+                    db.onversionchange = () => {
+                        try { db.close(); } catch (_) {}
+                        dropIfCurrent();
+                    };
+                    resolve(db);
+                };
+                request.onerror = () => {
+                    if (settled) return;
+                    settled = true;
+                    reject(request.error || new Error('保存データベースを開けませんでした。'));
+                };
+                request.onblocked = () => {
+                    if (settled) return;
+                    settled = true;
+                    reject(new Error('別のタブが保存データベースの更新を妨げています。ほかのタブを閉じて再読み込みしてください。'));
+                };
+            });
+            teamStorageDbPromise = promise;
+            // A failed open must not poison every later attempt.
+            promise.catch(() => {
+                if (teamStorageDbPromise === promise) teamStorageDbPromise = null;
             });
             return teamStorageDbPromise;
         }
@@ -1310,39 +1369,61 @@
             return db;
         }
 
+        // Run one storage operation, reopening the database and retrying once
+        // if the cached connection had already been closed by the browser.
+        // The migration is idempotent, so rerunning it after a reopen is safe.
+        async function withTeamStorageDatabase(operation) {
+            for (let attempt = 0; attempt < 2; attempt++) {
+                try {
+                    const db = await ensureTeamStorageReady();
+                    return await operation(db);
+                } catch (error) {
+                    if (attempt === 0 && isTeamStorageConnectionClosingError(error)) {
+                        invalidateTeamStorageConnection();
+                        continue;
+                    }
+                    throw error;
+                }
+            }
+        }
+
         async function teamStorageGetAll(storeName) {
-            const db = await ensureTeamStorageReady();
-            const tx = db.transaction(storeName, 'readonly');
-            const done = idbTransactionDone(tx);
-            const result = await idbRequestResult(tx.objectStore(storeName).getAll());
-            await done;
-            return result || [];
+            return withTeamStorageDatabase(async db => {
+                const tx = db.transaction(storeName, 'readonly');
+                const done = idbTransactionDone(tx);
+                const result = await idbRequestResult(tx.objectStore(storeName).getAll());
+                await done;
+                return result || [];
+            });
         }
 
         async function teamStorageGet(storeName, id) {
-            const db = await ensureTeamStorageReady();
-            const tx = db.transaction(storeName, 'readonly');
-            const done = idbTransactionDone(tx);
-            const result = await idbRequestResult(tx.objectStore(storeName).get(id));
-            await done;
-            return result || null;
+            return withTeamStorageDatabase(async db => {
+                const tx = db.transaction(storeName, 'readonly');
+                const done = idbTransactionDone(tx);
+                const result = await idbRequestResult(tx.objectStore(storeName).get(id));
+                await done;
+                return result || null;
+            });
         }
 
         async function teamStoragePut(storeName, record) {
-            const db = await ensureTeamStorageReady();
-            const tx = db.transaction(storeName, 'readwrite');
-            const done = idbTransactionDone(tx);
-            tx.objectStore(storeName).put(record);
-            await done;
-            return record;
+            return withTeamStorageDatabase(async db => {
+                const tx = db.transaction(storeName, 'readwrite');
+                const done = idbTransactionDone(tx);
+                tx.objectStore(storeName).put(record);
+                await done;
+                return record;
+            });
         }
 
         async function teamStorageDelete(storeName, id) {
-            const db = await ensureTeamStorageReady();
-            const tx = db.transaction(storeName, 'readwrite');
-            const done = idbTransactionDone(tx);
-            tx.objectStore(storeName).delete(id);
-            await done;
+            return withTeamStorageDatabase(async db => {
+                const tx = db.transaction(storeName, 'readwrite');
+                const done = idbTransactionDone(tx);
+                tx.objectStore(storeName).delete(id);
+                await done;
+            });
         }
 
         function enqueueTeamStorageWrite(work) {
@@ -1383,7 +1464,7 @@
                 else select.value = '';
             } catch (error) {
                 console.error('Saved team list could not be loaded:', error);
-                setSaveStatus(`保存一覧を読み込めませんでした：${error.message || error}`, true);
+                setSaveStatus(`保存一覧を読み込めませんでした：${describeTeamStorageError(error)}`, true);
             }
         }
 
@@ -1407,7 +1488,7 @@
                 else select.value = '';
             } catch (error) {
                 console.error('Draft list could not be loaded:', error);
-                setSaveStatus(`退避データの一覧を読み込めませんでした：${error.message || error}`, true);
+                setSaveStatus(`退避データの一覧を読み込めませんでした：${describeTeamStorageError(error)}`, true);
             }
         }
 
@@ -1433,7 +1514,7 @@
                     : `「${key}」を新規保存しました。`);
             } catch (error) {
                 console.error('Team save failed:', error);
-                setSaveStatus(`保存できませんでした：${error.message || error}。ブラウザの空き容量・サイトの保存許可を確認してください。`, true);
+                setSaveStatus(`保存できませんでした：${describeTeamStorageError(error)} ブラウザの空き容量・サイトの保存許可を確認してください。`, true);
             }
         }
 
@@ -1496,7 +1577,7 @@
                 if (DOM.builder.saveName) DOM.builder.saveName.value = record.name || '';
             } catch (error) {
                 console.error('Team load failed:', error);
-                setSaveStatus(`読み込みに失敗しました：${error.message || error}`, true);
+                setSaveStatus(`読み込みに失敗しました：${describeTeamStorageError(error)}`, true);
             }
         }
 
@@ -1519,7 +1600,7 @@
                 setSaveStatus(`「${newName}」を更新しました。`);
             } catch (error) {
                 console.error('Team update failed:', error);
-                setSaveStatus(`更新できませんでした：${error.message || error}`, true);
+                setSaveStatus(`更新できませんでした：${describeTeamStorageError(error)}`, true);
             }
         }
 
@@ -1540,7 +1621,7 @@
                 setSaveStatus(`構築名を「${name}」に変更しました。`);
             } catch (error) {
                 console.error('Team rename failed:', error);
-                setSaveStatus(`名前を変更できませんでした：${error.message || error}`, true);
+                setSaveStatus(`名前を変更できませんでした：${describeTeamStorageError(error)}`, true);
             }
         }
 
@@ -1554,7 +1635,7 @@
                 setSaveStatus(`「${current.name}」を削除しました。`);
             } catch (error) {
                 console.error('Team delete failed:', error);
-                setSaveStatus(`削除できませんでした：${error.message || error}`, true);
+                setSaveStatus(`削除できませんでした：${describeTeamStorageError(error)}`, true);
             }
         }
 
@@ -1571,7 +1652,7 @@
                 setSaveStatus(`退避データを復元しました。${backup ? '復元前の作業も別の退避データとして保存しました。' : ''}${removedDuplicates.length ? ` 持ち物重複${removedDuplicates.length}個は「なし」に変更しました。` : ''}`);
             } catch (error) {
                 console.error('Draft restore failed:', error);
-                setSaveStatus(`退避データを復元できませんでした：${error.message || error}`, true);
+                setSaveStatus(`退避データを復元できませんでした：${describeTeamStorageError(error)}`, true);
             }
         }
 
@@ -1587,7 +1668,7 @@
                 setSaveStatus('退避データを削除しました。');
             } catch (error) {
                 console.error('Draft delete failed:', error);
-                setSaveStatus(`退避データを削除できませんでした：${error.message || error}`, true);
+                setSaveStatus(`退避データを削除できませんでした：${describeTeamStorageError(error)}`, true);
             }
         }
 
@@ -1605,7 +1686,7 @@
                 };
                 enqueueTeamStorageWrite(() => teamStoragePut('drafts', record)).catch(error => {
                     console.error('Working draft autosave failed:', error);
-                    setSaveStatus(`編集中の構築を自動保存できませんでした：${error.message || error}`, true);
+                    setSaveStatus(`編集中の構築を自動保存できませんでした：${describeTeamStorageError(error)}`, true);
                 });
             } catch (error) {
                 console.error('Working draft snapshot failed:', error);
@@ -1623,7 +1704,13 @@
                 if (emergencyDraft?.team && Array.isArray(emergencyDraft.team)) {
                     const emergencyTime = Date.parse(emergencyDraft.savedAt || '') || 0;
                     const indexedTime = Date.parse(data?.savedAt || '') || 0;
-                    if (!data || emergencyTime >= indexedTime) {
+                    // Defence against older saves: an emergency snapshot taken
+                    // mid-battle may hold only the 3 selected Pokémon. Never let
+                    // it shrink a fuller builder team stored in IndexedDB.
+                    const emergencyCount = emergencyDraft.team.filter(Boolean).length;
+                    const indexedCount = Array.isArray(data?.team) ? data.team.filter(Boolean).length : 0;
+                    const emergencyWouldShrinkTeam = emergencyCount <= 3 && indexedCount > emergencyCount;
+                    if (!emergencyWouldShrinkTeam && (!data || emergencyTime >= indexedTime)) {
                         data = {
                             id:'active', name:'作業中の構築', kind:'active',
                             savedAt:emergencyDraft.savedAt || new Date().toISOString(),
@@ -1649,7 +1736,7 @@
                 }
             } catch (error) {
                 console.error('Working draft could not be restored:', error);
-                setSaveStatus(`前回の作業内容を復元できませんでした：${error.message || error}`, true);
+                setSaveStatus(`前回の作業内容を復元できませんでした：${describeTeamStorageError(error)}`, true);
             } finally {
                 teamStorageReadyForPagehide = true;
             }
@@ -1658,9 +1745,20 @@
         window.addEventListener('pagehide', () => {
             if (!teamStorageReadyForPagehide) return;
             try {
+                // During team preview / battle AppState.team holds only the
+                // 3 selected Pokémon; persist the 6-Pokémon builder snapshot
+                // instead so reloading cannot shrink the saved team. In the
+                // builder itself AppState.team is the (possibly edited) team.
+                const inPreviewOrBattle = ['screenPreview', 'screenBattle'].some(id => {
+                    const screen = document.getElementById(id);
+                    return screen && !screen.classList.contains('hidden');
+                });
+                const teamToSave = inPreviewOrBattle && AppState.builderTeamSnapshot?.length
+                    ? AppState.builderTeamSnapshot
+                    : AppState.team;
                 const emergencyDraft = {
                     savedAt: new Date().toISOString(),
-                    team: deepClone(AppState.team),
+                    team: deepClone(teamToSave),
                     settings: deepClone(AppState.battleSettings)
                 };
                 localStorage.setItem(TEAM_STORAGE_LEGACY_AUTOSAVE_KEY, JSON.stringify(emergencyDraft));
@@ -3050,6 +3148,15 @@
                 if(fullTeam.length !== 6) { alert('対戦には6体のポケモンが必要です。'); return; }
                 const duplicateItem = findFirstHeldItemDuplicate(fullTeam);
                 if (duplicateItem) { alert(heldItemClauseError(duplicateItem, '自分のチーム')); return; }
+                const seenSpeciesKeys = new Set();
+                for (const pokemon of fullTeam) {
+                    const speciesKey = getPokemonSpeciesClauseKey(pokemon);
+                    if (speciesKey && seenSpeciesKeys.has(speciesKey)) {
+                        alert(`同じポケモンはチームに1匹までです（${pokemon.name} が重複しています）。フォルム違いも同じポケモンとして数えます。`);
+                        return;
+                    }
+                    if (speciesKey) seenSpeciesKeys.add(speciesKey);
+                }
                 if (AppState.battleSettings.legendRule === 'off' && fullTeam.some(p =>
                     isRestrictedLegendaryPokemon(p) || !!p.isMythical || !!p.speciesData?.is_mythical
                 )) {
@@ -3111,13 +3218,15 @@
             if(DOM.preview.confirm) DOM.preview.confirm.onclick = () => startBattleFromPreview();
 
             if(DOM.battle.btnMega) DOM.battle.btnMega.onclick = () => {
+                const activePokemon = AppState.team?.[AppState.battle.playerActiveIdx];
+                if (AppState.battle.isAnimating || AppState.battle.playerMegaUsed || !canUseMegaEvolution(activePokemon)) return;
                 const isActive = DOM.battle.btnMega.dataset.active === "true";
                 if(isActive) {
                     DOM.battle.btnMega.dataset.active = "false";
-                    DOM.battle.btnMega.className = "bg-gray-600 text-white text-xs px-2 py-1 rounded border border-gray-400";
+                    DOM.battle.btnMega.className = "bg-gray-600 text-white text-xs px-2 py-1 rounded border border-gray-400 disabled:opacity-50 disabled:cursor-not-allowed";
                 } else {
                     DOM.battle.btnMega.dataset.active = "true";
-                    DOM.battle.btnMega.className = "bg-purple-600 text-white text-xs px-2 py-1 rounded animate-pulse border border-purple-400 shadow-[0_0_10px_purple]";
+                    DOM.battle.btnMega.className = "bg-purple-600 text-white text-xs px-2 py-1 rounded animate-pulse border border-purple-400 shadow-[0_0_10px_purple] disabled:opacity-50 disabled:cursor-not-allowed";
                 }
             };
             if (DOM.battle.btnUltraBurst) DOM.battle.btnUltraBurst.onclick = () => {
@@ -3139,7 +3248,7 @@
             };
 
             if(DOM.battle.btnRun) DOM.battle.btnRun.onclick = () => {
-                if(confirm("勝負から逃げ出しますか？")) location.reload();
+                if(confirm("勝負から逃げ出しますか？")) surrenderBattle();
             };
         }
 
@@ -3182,6 +3291,7 @@
                             <div class="flex gap-1 mt-1">${pkmn.types.map(t => createTypeBadge(t)).join('')}</div>
                             <div class="text-xs text-cyan-700 font-bold mt-1">テラスタイプ：${getTypeName(pkmn.teraType || pkmn.types[0] || 'normal')}</div>
                             <div class="text-xs text-gray-500 mt-1">Item: ${ITEMS[pkmn.item]?.name || 'なし'}</div>
+                            ${pkmn.item === 'mega-stone' && getMegaEvolutionDisplayName(pkmn) ? `<div class="text-xs font-bold text-purple-700 mt-1">メガシンカ先：${getMegaEvolutionDisplayName(pkmn)}</div>` : ''}
                             ${pkmn.canGigantamax && pkmn.gigantamaxMode === 'gigantamax' ? '<div class="text-xs font-bold text-red-600 mt-1">キョダイマックス</div>' : ''}
                         `;
                         slots[i].className = "bg-blue-50 p-4 rounded-lg shadow cursor-pointer hover:shadow-md border-2 border-transparent hover:border-blue-400 transition-all flex flex-col items-center justify-center min-h-[120px]";
@@ -3329,6 +3439,10 @@
 
         function canUseMegaEvolution(pokemon) {
             if (!pokemon) return false;
+            // Already Mega Evolved (flag, or the current form itself is a Mega
+            // form) can never Mega Evolve again, even if a used-flag was lost.
+            if (pokemon.megaEvolved) return false;
+            if (/-mega(?:-|$)/.test(String(pokemon.variantName || '').toLowerCase())) return false;
             if (isRayquazaWithDragonAscent(pokemon)) return true;
             return normalizeBattleItemId(pokemon.item) === 'mega-stone'
                 && !!(pokemon.megaFormName || pokemon.megaForms?.[0]);
@@ -3337,6 +3451,19 @@
         function getSelectedMegaForm(pokemon) {
             if (isRayquazaWithDragonAscent(pokemon)) return 'rayquaza-mega';
             return pokemon?.megaFormName || pokemon?.megaForms?.[0] || null;
+        }
+
+        // Display name of the selected Mega Evolution, e.g. メガリザードンX.
+        // Returns null when no Mega form is selected. baseName/formName can be
+        // supplied by executeMegaEvolution, where the form comes from
+        // getSelectedMegaForm (e.g. Rayquaza) rather than megaFormName.
+        function getMegaEvolutionDisplayName(pokemon, baseName=null, formName=null) {
+            const form = String(formName || pokemon?.megaFormName || '').toLowerCase();
+            if (!/-mega(?:-|$)/.test(form)) return null;
+            const suffix = form.endsWith('-mega-x') ? 'X' : form.endsWith('-mega-y') ? 'Y' : '';
+            const name = baseName || pokemon?.nameJa || pokemon?.name || '';
+            if (!name || name.startsWith('メガ')) return name || null;
+            return `メガ${name}${suffix}`;
         }
 
         function isOgerponConfig(config) {
@@ -4079,6 +4206,7 @@
                 ${isPlayerCard ? `
                     <div class="mt-2 flex flex-wrap items-center gap-1 text-xs"><span class="font-bold text-cyan-800">テラスタイプ：</span><span class="type-badge type-${previewEscapeHtml(teraType)}">${previewEscapeHtml(getTypeName(teraType))}</span></div>
                     <div class="text-xs text-gray-600 mt-2">もちもの: ${previewEscapeHtml(ITEMS[pokemon.item]?.name || 'なし')}</div>
+                    ${pokemon.item === 'mega-stone' && getMegaEvolutionDisplayName(pokemon) ? `<div class="text-xs font-bold text-purple-700">メガシンカ先：${previewEscapeHtml(getMegaEvolutionDisplayName(pokemon))}</div>` : ''}
                     <div class="text-xs text-gray-600">特性: ${previewEscapeHtml(getAbilityDisplayName(pokemon))}</div>
                     <div class="mt-2 flex items-center justify-between gap-2 text-xs font-bold ${selected?'text-green-700':'text-gray-500'}"><span>${selected ? `選出 ${selectedOrder+1} 番目` : 'タップして選出'}</span><span class="text-cyan-700">長押し／ダブルタップ：技</span></div>
                 ` : `<div class="text-xs mt-2 font-bold text-gray-400">見せ合い</div>`}`;
@@ -4222,6 +4350,20 @@
             AppState.battle.forcedSwitch = false;
             AppState.battle._forcedSwitchReason = null;
             AppState.battle.hazards = { player:{stealthRock:false,spikes:0,toxicSpikes:0,stickyWeb:false}, enemy:{stealthRock:false,spikes:0,toxicSpikes:0,stickyWeb:false} };
+            // Gimmick buttons are persistent DOM nodes. Locks from the previous
+            // battle (rampage moves, online waiting) set disabled=true and no
+            // renderer ever cleared it, so after changing the gimmick rule the
+            // new rule's button could stay disabled while looking enabled.
+            // Reset every gimmick button's DOM state at battle start; the
+            // renderers then decide visibility for the current rule.
+            for (const buttonId of ['btnMegaEvolve', 'btnDynamax', 'btnTerastallize', 'btnUltraBurst']) {
+                const button = document.getElementById(buttonId);
+                if (!button) continue;
+                button.disabled = false;
+                button.dataset.active = 'false';
+                button.title = '';
+                button.removeAttribute('aria-disabled');
+            }
             prepareTeamForBattle(AppState.team);
             prepareTeamForBattle(AppState.enemyTeam);
             cacheDOM();
@@ -4264,6 +4406,30 @@
             renderBattleUI();
         }
 
+        // Surrender (offline): record the loss and show the result screen
+        // instead of reloading the page, which used to skip the defeat
+        // handling and overwrite the saved 6-Pokémon team with the 3 selected.
+        function surrenderBattle() {
+            cacheDOM();
+            if (AppState.battle._battleEnded) return;
+            AppState.battle._battleEnded = true;
+            AppState.battle.isAnimating = false;
+            AppState.battle.forcedSwitch = false;
+            AppState.battle._forcedSwitchReason = null;
+            delete AppState.battle._pendingTurnContinuation;
+            delete AppState.battle._turnIntents;
+            if (DOM.battle.switchModal) DOM.battle.switchModal.classList.add('hidden');
+            logMsg('勝負から 逃げ出した！<br>目の前が まっくらになった...');
+            if (DOM.battle.moves) DOM.battle.moves.innerHTML = `<button id="btnReturnBuilder" class="col-span-2 bg-blue-600 hover:bg-blue-500 text-white rounded font-bold text-lg border-2 border-blue-400 p-2">構築画面へ戻る</button>`;
+            if (DOM.battle.btnSwitch) DOM.battle.btnSwitch.classList.add('hidden');
+            if (DOM.battle.btnRun) DOM.battle.btnRun.classList.add('hidden');
+            if (DOM.battle.btnMega) DOM.battle.btnMega.classList.add('hidden');
+            if (DOM.battle.btnDynamax) DOM.battle.btnDynamax.classList.add('hidden');
+            if (DOM.battle.btnTera) DOM.battle.btnTera.classList.add('hidden');
+            if (DOM.battle.btnUltraBurst) DOM.battle.btnUltraBurst.classList.add('hidden');
+            document.getElementById('btnReturnBuilder')?.addEventListener('click', returnToBuilder);
+        }
+
         function returnToBuilder() {
             AppState.battle.isAnimating = false;
             AppState.team = deepClone(AppState.builderTeamSnapshot || AppState.team);
@@ -4301,13 +4467,78 @@
             return mult;
         }
 
+        // Pure type effectiveness for display/messages: the type chart plus
+        // ability immunities only. Damage-reduction abilities (Multiscale,
+        // Filter, Thick Fat, ...) are folded into getTypeMultiplier for damage,
+        // but they must not turn a super-effective label into a neutral one.
+        function getPureTypeEffectiveness(moveType, defender, attacker=null, move=null) {
+            if (!defender) return 1;
+            if (moveType === 'stellar') return defender.isTerastallized ? 2 : 1;
+            const attackerAbility = normalizeBattleAbilityId(attacker?.ability);
+            const bypass = ['mold-breaker','teravolt','turboblaze'].includes(attackerAbility)
+                && !isDisabledByNeutralizingGas(attacker);
+            const defenderAbility = normalizeBattleAbilityId(defender.ability);
+            if (!bypass && !isAbilitySuppressed(defender, attacker) && !isDisabledByNeutralizingGas(defender)) {
+                const immunities = {
+                    levitate:['ground'], 'earth-eater':['ground'],
+                    'water-absorb':['water'], 'storm-drain':['water'], 'dry-skin':['water'],
+                    'volt-absorb':['electric'], 'lightning-rod':['electric'], 'motor-drive':['electric'],
+                    'flash-fire':['fire'], 'well-baked-body':['fire'],
+                    'sap-sipper':['grass'], soundproof:[], damp:[]
+                };
+                if ((immunities[defenderAbility] || []).includes(moveType)
+                    && !(moveType === 'ground' && normalizeBattleItemId(defender.item) === 'iron-ball')) return 0;
+                if (defenderAbility === 'soundproof' && move?.isSound) return 0;
+            }
+            if (normalizeBattleItemId(defender.item) === 'air-balloon' && moveType === 'ground') return 0;
+            let mult = 1;
+            for (const defT of defender.types || []) {
+                mult *= (typeEffectiveness[moveType]?.[defT] ?? 1);
+            }
+            if (mult === 0 && ['scrappy','minds-eye'].includes(attackerAbility)
+                && (moveType === 'normal' || moveType === 'fighting')
+                && (defender.types || []).includes('ghost')) {
+                mult = (defender.types || []).filter(t => t !== 'ghost')
+                    .reduce((m, t) => m * (typeEffectiveness[moveType]?.[t] ?? 1), 1);
+            }
+            if (!bypass && defenderAbility === 'wonder-guard'
+                && !isAbilitySuppressed(defender, attacker) && mult > 0 && mult <= 1) return 0;
+            return mult;
+        }
+
+        // Main-series wording; neutral (1x) shows no label at all.
         function getEffectivenessLabel(mult) {
             if (mult === 0) return 'こうかなし';
             if (mult >= 4) return 'ちょうばつぐん';
             if (mult > 1) return 'ばつぐん';
             if (mult <= 0.25) return 'かなりいまひとつ';
             if (mult < 1) return 'いまひとつ';
-            return 'こうかあり';
+            return '';
+        }
+
+        // Moves/abilities that reach the Pokémon behind a Substitute.
+        // Phantom Force / Shadow Force / Hyperspace moves bypass it in the
+        // main series; their Dynamax conversions do not.
+        const SUBSTITUTE_BYPASS_MOVES = new Set([
+            'phantom-force', 'shadow-force', 'hyperspace-fury', 'hyperspace-hole'
+        ]);
+        const SUBSTITUTE_BYPASS_SOUND_MOVES = new Set([
+            'boomburst','hyper-voice','overdrive','snarl','bug-buzz','parting-shot',
+            'roar','whistle','sing','perish-song','growl','screech','supersonic',
+            'metal-sound','grass-whistle','heal-bell','uproar','echoed-voice',
+            'round','confide','disarming-voice','noble-roar','relic-song',
+            'sparkling-aria','clanging-scales','clangorous-soul','overdrive',
+            'eerie-spell','torch-song','alluring-voice','psychic-noise'
+        ]);
+        function moveBypassesSubstitute(attacker, move) {
+            if (!move) return false;
+            if (normalizeBattleAbilityId(attacker?.ability) === 'infiltrator'
+                && !isDisabledByNeutralizingGas(attacker)) return true;
+            if (move._isDynamaxMove) return false;
+            const name = String(move.nameEn || '').toLowerCase();
+            if (name === 'struggle') return true;
+            if (SUBSTITUTE_BYPASS_MOVES.has(name)) return true;
+            return !!move.isSound || SUBSTITUTE_BYPASS_SOUND_MOVES.has(name);
         }
 
         function updateSubstituteVisual(pokemon, side) {
@@ -4372,10 +4603,10 @@
                     btn.type = 'button';
                     const displayType = getDisplayMoveType(pActive, move);
                     const isStatusMove = move.damage_class === 'status' || Number(move.power || 0) <= 0;
-                    const mult = isStatusMove ? 1 : getTypeMultiplier(displayType, eActive);
+                    const mult = isStatusMove ? 1 : getPureTypeEffectiveness(displayType, eActive, pActive, move);
                     const effectText = isStatusMove ? '' : getEffectivenessLabel(mult);
                     btn.className = `flex flex-col items-center justify-center type-${displayType} text-white font-bold rounded shadow border-2 border-white/50 hover:brightness-110 active:scale-95 transition-all p-1 disabled:opacity-50`;
-                    const effectSpan = isStatusMove ? '' : `<span class="text-[0.6rem] bg-black/40 px-1 rounded">${effectText}</span>`;
+                    const effectSpan = effectText ? `<span class="text-[0.6rem] bg-black/40 px-1 rounded">${effectText}</span>` : '';
                     const movePowerLabel = move.nameEn === 'heavy-slam'
                         ? `可変:${getHeavySlamBasePower(pActive, eActive)}${eActive._minimized ? '×2' : ''}（40～120）`
                         : (move.power || '-');
@@ -4390,7 +4621,7 @@
                 if(megaAvailable) {
                     DOM.battle.btnMega.classList.remove('hidden');
                     DOM.battle.btnMega.dataset.active = 'false';
-                    DOM.battle.btnMega.className = 'bg-gray-600 text-white text-xs px-2 py-1 rounded border border-gray-400';
+                    DOM.battle.btnMega.className = 'bg-gray-600 text-white text-xs px-2 py-1 rounded border border-gray-400 disabled:opacity-50 disabled:cursor-not-allowed';
                 } else {
                     DOM.battle.btnMega.classList.add('hidden');
                 }
@@ -4477,6 +4708,18 @@
             }
             if(DOM.battle.btnSwitch) DOM.battle.btnSwitch.disabled = !canInteract;
             if(DOM.battle.btnRun) DOM.battle.btnRun.disabled = !canInteract;
+            // Keep gimmick buttons in sync with the other controls. They were
+            // only ever disabled (rampage / online locks) and never re-enabled,
+            // which left a stale disabled state across battles and rule changes.
+            // Outer wrappers (rampage, online lock) re-disable after this when
+            // their lock still applies.
+            for (const button of [DOM.battle.btnMega, DOM.battle.btnDynamax, DOM.battle.btnTera, DOM.battle.btnUltraBurst]) {
+                if (!button) continue;
+                button.disabled = !canInteract;
+                button.title = canInteract
+                    ? '押して予約し、技を選ぶと発動します'
+                    : (AppState.battle?.forcedSwitch ? '交代先を選んでください' : '行動の処理中です');
+            }
         }
 
         function renderSwitchModal() {
@@ -4710,6 +4953,8 @@
                 poisonheal:'poison-heal', 'ポイズンヒール':'poison-heal',
                 poisontouch:'poison-touch', 'どくしゅ':'poison-touch',
                 download:'download', 'ダウンロード':'download',
+                'mind-eye':'minds-eye', 'mind-s-eye':'minds-eye', "mind's-eye":'minds-eye',
+                mindseye:'minds-eye', mindeye:'minds-eye',
                 magicguard:'magic-guard', 'マジックガード':'magic-guard',
                 intrepidsword:'intrepid-sword', 'ふとうのけん':'intrepid-sword', 'ふとうの剣':'intrepid-sword',
                 flashfire:'flash-fire', 'もらいび':'flash-fire'
@@ -6404,7 +6649,7 @@
             let utility = 0;
             if (Number(move.power)>0 && move.damage_class !== 'status') {
                 const rawDamage = kurokoEstimatedDamage(attacker,defender,move);
-                if (defender.substituteHp > 0 && !move.isSound && attacker.ability !== 'infiltrator') {
+                if (defender.substituteHp > 0 && !moveBypassesSubstitute(attacker, move)) {
                     const dealtToSub = Math.min(defender.substituteHp,rawDamage);
                     defender.substituteHp = Math.max(0,defender.substituteHp-dealtToSub);
                     utility += dealtToSub/Math.max(1,defender.maxHp)*22;
@@ -6848,7 +7093,10 @@
                     if (enemyAction.type === 'move' && enemyAction.moveIndex >= 0 && canUltraBurst(eActive) && !AppState.battle.enemyUltraBurstUsed) {
                         await executeUltraBurst('enemy');
                     }
-                    if (gimmickRule === 'tera' && !AppState.battle.enemyTeraUsed && enemyAction.type === 'move' && shouldEnemyTerastallize(eActive, selectedEnemyMove, activePlayer, playerAction.type === 'move' ? selectedPlayerMove : null)) {
+                    // Do not pass the player's selected move: both sides choose
+                    // simultaneously, so the enemy must not peek at it to decide
+                    // a defensive Terastallization.
+                    if (gimmickRule === 'tera' && !AppState.battle.enemyTeraUsed && enemyAction.type === 'move' && shouldEnemyTerastallize(eActive, selectedEnemyMove, activePlayer, null)) {
                         await executeTerastallization('enemy');
                     }
                     if (gimmickRule === 'dynamax' && !AppState.battle.enemyDynamaxUsed && enemyAction.type === 'move' && shouldEnemyDynamax(eActive, activePlayer)) {
@@ -7059,6 +7307,7 @@
             const pkmn = isPlayer ? AppState.team[AppState.battle.playerActiveIdx] : AppState.enemyTeam[AppState.battle.enemyActiveIdx];
             const dom = isPlayer ? DOM.battle.player : DOM.battle.enemy;
             initBattlePokemonState(pkmn);
+            if (AppState.battle[isPlayer ? 'playerMegaUsed' : 'enemyMegaUsed']) return;
             if (!canUseMegaEvolution(pkmn)) return;
             const targetName = getSelectedMegaForm(pkmn);
             if (!targetName) return;
@@ -7078,22 +7327,46 @@
                 pkmn.types = megaData.types.map(t => t.type.name);
                 pkmn.baseStats = newBaseStats;
                 pkmn.stats = calculateStats(newBaseStats, pkmn.evs, pkmn.nature);
+                const abilityBeforeMega = normalizeBattleAbilityId(pkmn.ability);
                 pkmn.ability = megaData.abilities?.[0]?.ability?.name || pkmn.ability;
                 pkmn.spriteFront = megaData.sprites.front_default || megaData.sprites.other?.['official-artwork']?.front_default;
                 pkmn.spriteBack = megaData.sprites.back_default || megaData.sprites.front_default;
-                pkmn.name = await fetchLocalizedName(speciesData?.url || megaData.species?.url || '', pkmn.nameJa || pkmn.name);
+                // Commit the evolution (used flag + megaEvolved) as soon as the
+                // Mega form data is applied. Previously this happened only after
+                // the localized-name fetch, so a failure there left a Mega form
+                // whose button was still usable and whose success log was lost.
                 pkmn.megaEvolved = true;
                 pkmn.statStages = pkmn.statStages || {hp:0,attack:0,defense:0,'special-attack':0,'special-defense':0,speed:0};
                 if(isPlayer) AppState.battle.playerMegaUsed = true; else AppState.battle.enemyMegaUsed = true;
+                let speciesNameJa = pkmn.nameJa || pkmn.name;
+                try {
+                    speciesNameJa = await fetchLocalizedName(speciesData?.url || megaData.species?.url || '', speciesNameJa);
+                } catch (_) { /* display name fallback below */ }
+                if (!pkmn.nameJa) pkmn.nameJa = speciesNameJa;
+                pkmn.name = getMegaEvolutionDisplayName(pkmn, speciesNameJa, targetName) || speciesNameJa;
                 if(dom.sprite) { dom.sprite.classList.remove('anim-mega'); dom.sprite.src = pkmn.spriteBack || pkmn.spriteFront; dom.sprite.style.filter = 'drop-shadow(0 0 10px rgba(200,100,255,0.8))'; }
                 logMsg(`${pkmn.name} は メガシンカした！`);
                 await sleep(900);
-                await activateIntimidate(side);
+                // Entry abilities of the new form (Drought, Intimidate, ...)
+                // activate right after Mega Evolution. Only when the ability
+                // actually changed, so an unchanged ability does not re-fire.
+                if (normalizeBattleAbilityId(pkmn.ability) !== abilityBeforeMega) {
+                    if (normalizeBattleAbilityId(pkmn.ability) === 'intimidate') {
+                        // The entry token may already be consumed from before
+                        // Mega Evolution; allow the new Intimidate to fire once.
+                        pkmn._intimidateAppliedEntryToken = null;
+                    }
+                    await activateEntryBattleAbility(side);
+                }
             } catch(e) {
                 console.error('Mega evolution failed:', e);
                 if(dom.sprite) dom.sprite.classList.remove('anim-mega');
-                logMsg('しかし メガシンカできなかった！');
-                await sleep(650);
+                // If the form was already applied, the evolution stands (and
+                // its log lines remain); only a pre-commit failure is a failure.
+                if (!pkmn.megaEvolved) {
+                    logMsg('しかし メガシンカできなかった！');
+                    await sleep(650);
+                }
             }
         }
 
@@ -7194,7 +7467,8 @@
             if(domSprite) { domSprite.style.transform = 'scale(0)'; domSprite.style.transition = 'transform 0.3s'; }
             await sleep(450);
             if(isPlayer) AppState.battle.playerActiveIdx = newIdx; else AppState.battle.enemyActiveIdx = newIdx;
-            newPokemon.megaEvolved = false;
+            // Mega Evolution persists through switches; do not clear
+            // megaEvolved on switch-in (it made the Mega button reappear).
             if(domSprite) { domSprite.style.transform = 'scale(1)'; }
             renderBattleUI();
             logMsg(`ゆけっ！ ${newName}！`);
@@ -7376,9 +7650,7 @@
             const targetCurrentHp = Math.max(0, Number(defender.currentHp) || 0);
             const nominalDamage = Math.max(1, Math.floor(targetCurrentHp / 2));
             const defenderSide = attackerSide === 'player' ? 'enemy' : 'player';
-            const substituteBlocksDamage = Number(defender.substituteHp) > 0
-                && !move.isSound
-                && attacker.ability !== 'infiltrator';
+            const substituteBlocksDamage = Number(defender.substituteHp) > 0 && !moveBypassesSubstitute(attacker, move);
             let dealtToSubstitute = false;
             let dealtToPokemon = 0;
 
@@ -7698,7 +7970,7 @@
                         ? (noGuardGuaranteesHit ? 100 : 30)
                         : heavySlamAgainstMinimize
                             ? 100
-                            : getEffectiveAccuracy(attacker, defender, move.accuracy || 100, move.nameEn);
+                            : getEffectiveAccuracy(attacker, defender, move.accuracy || 100, move.nameEn, move);
             if (accuracy < 100 && Math.random() * 100 >= accuracy) {
                 attacker._lastMoveResolution.missed = true;
                 logMsg(`${attacker.name} の ${move.name} は はずれた！`);
@@ -7783,7 +8055,7 @@
                 }
                 attacker._lastMoveResolution.hit = true;
                 attacker._lastMoveContact = false;
-                if (defender.substituteHp > 0) {
+                if (defender.substituteHp > 0 && !moveBypassesSubstitute(attacker, move)) {
                     defender.substituteHp = 0;
                     defender.substituteMaxHp = 0;
                     updateSubstituteVisual(defender, isPlayerAttacker ? 'enemy' : 'player');
@@ -7827,7 +8099,9 @@
                 : getMoveAttackStatForDamage(attacker, defender, move, false);
             let defStat = move.damage_class === 'special' ? getBattleStat(defender, 'special-defense') : getBattleStat(defender, 'defense');
 
-            const typeMult = getTypeMultiplier(move.type, defender);
+            // Pass attacker and move so Mold Breaker, Scrappy / Mind's Eye,
+            // Fluffy and Ice Scales are reflected in the damage multiplier.
+            const typeMult = getTypeMultiplier(move.type, defender, attacker, move);
             const stab = getStabMultiplier(attacker, move.type);
             if (typeMult === 0 && move.power > 0) {
                 attacker._lastMoveResolution.immune = true;
@@ -7867,21 +8141,23 @@
                 const wallMultFinal = AppState._wallMultiplier || 1;
                 if (AppState._criticalHit) {
                     atkStat = getMoveAttackStatForDamage(attacker, defender, move, true);
-                    defStat = getCritStat(defender, move.damage_class === 'special' ? 'special-defense' : 'defense');
+                    defStat = getCritStat(defender, move.damage_class === 'special' ? 'special-defense' : 'defense', 'defender');
                 }
                 const heavySlamMinimizeMultiplier = move.nameEn === 'heavy-slam' && defender._minimized ? 2 : 1;
                 const effectiveBasePower = move.power * knockOffPowerMultiplier * heavySlamMinimizeMultiplier;
                 damage = Math.floor((((2 * 50 / 5) + 2) * effectiveBasePower * (atkStat / Math.max(1, defStat))) / 50) + 2;
                 damage = Math.max(1, Math.floor(damage * stab * typeMult * itemMult * randomMult * burnMultiplier * critMult * wallMultFinal));
 
+                substituteBlocksDamage = defender.substituteHp > 0 && !moveBypassesSubstitute(attacker, move);
                 const wasFullHp = defender.currentHp === defender.maxHp;
-                if(!defender._endureActive && defender.item === 'focus-sash' && wasFullHp && damage >= defender.currentHp) {
+                // Focus Sash only reacts to damage to the Pokémon itself, not
+                // to damage absorbed by its Substitute.
+                if(!substituteBlocksDamage && !defender._endureActive && defender.item === 'focus-sash' && wasFullHp && damage >= defender.currentHp) {
                     damage = Math.max(0, defender.currentHp - 1);
                     defender.item = 'none';
                     logMsg(`${defender.name} は きあいのタスキで もちこたえた！`);
                     await sleep(550);
                 }
-                substituteBlocksDamage = defender.substituteHp > 0 && !move.isSound && move.nameEn !== 'struggle' && normalizeBattleAbilityId(attacker.ability) !== 'infiltrator';
                 attacker._lastMoveResolution.substituteBlocked = !!substituteBlocksDamage;
                 damageToPokemon = damage;
                 if (substituteBlocksDamage) {
@@ -7942,22 +8218,23 @@
                 if(defDom.sprite) defDom.sprite.classList.add('anim-damage');
                 updateHpBar(defender, defDom);
                 updateSubstituteVisual(defender, isPlayerAttacker ? 'enemy' : 'player');
+                // Effectiveness feedback uses pure type effectiveness, not the
+                // damage multiplier (which folds in Multiscale/Filter/etc.), and
+                // neutral hits show no message, as in the main series.
+                const pureTypeMult = getPureTypeEffectiveness(move.type, defender, attacker, move);
                 if (damage > 0) {
                     if (substituteBlocksDamage) playBattleSfx('hit');
-                    else if (typeMult > 1) playBattleSfx('super');
-                    else if (typeMult < 1) playBattleSfx('resist');
+                    else if (pureTypeMult > 1) playBattleSfx('super');
+                    else if (pureTypeMult < 1) playBattleSfx('resist');
                     else playBattleSfx('hit');
                 }
                 if (!substituteBlocksDamage && damageToPokemon > 0) await tryActivateSitrusBerry(defender, defDom);
                 if(AppState._criticalHit) { logMsg('きゅうしょに あたった！'); await sleep(300); }
-                // Effectiveness feedback is only for damaging moves; status/utility moves
-                // should not show a misleading 'super effective' style message.
-                if (move.power > 0) {
-                    if(typeMult >= 4) logMsg('こうかは ちょうばつぐんだ！');
-                    else if(typeMult > 1) logMsg('こうかは ばつぐんだ！');
-                    else if(typeMult <= 0.25) logMsg('こうかは かなり いまひとつのようだ。');
-                    else if(typeMult < 1) logMsg('こうかは いまひとつのようだ。');
-                    else logMsg('こうかあり！');
+                if (move.power > 0 && pureTypeMult !== 1) {
+                    if(pureTypeMult >= 4) logMsg('こうかは ちょうばつぐんだ！');
+                    else if(pureTypeMult > 1) logMsg('こうかは ばつぐんだ！');
+                    else if(pureTypeMult <= 0.25 && pureTypeMult > 0) logMsg('こうかは かなり いまひとつのようだ。');
+                    else if(pureTypeMult < 1 && pureTypeMult > 0) logMsg('こうかは いまひとつのようだ。');
                 }
                 await sleep(650);
                 if(defDom.sprite) defDom.sprite.classList.remove('anim-damage');
@@ -8015,7 +8292,7 @@
             const isFinalMultiHitStrike = !Number(move._multiHitTotal) || Number(move._multiHitIndex) >= Number(move._multiHitTotal);
             if (isFinalMultiHitStrike) {
                 if (move.power > 0 && defender.currentHp > 0 && !substituteBlocksDamage) await applyMoveSecondaryEffects(attacker, defender, move, defDom, attDom);
-                else if (move.power === 0 && defender.currentHp > 0 && (!defender.substituteHp || move.isSound)) await applyMoveSecondaryEffects(attacker, defender, move, defDom, attDom);
+                else if (move.power === 0 && defender.currentHp > 0 && (!defender.substituteHp || moveBypassesSubstitute(attacker, move))) await applyMoveSecondaryEffects(attacker, defender, move, defDom, attDom);
             }
         }
 
@@ -8131,7 +8408,7 @@
                 if(DOM.battle.btnRun) DOM.battle.btnRun.classList.add('hidden');
                 if(DOM.battle.btnMega) DOM.battle.btnMega.classList.add('hidden');
                 document.getElementById('btnReturnBuilder')?.addEventListener('click', returnToBuilder);
-                setTimeout(() => { if (document.getElementById('screenBattle') && !document.getElementById('screenBattle').classList.contains('hidden')) returnToBuilder(); }, 1800);
+                // Stay on the result screen until the player presses the button.
             } else {
                 if(isPlayer) {
                     AppState.battle.forcedSwitch = true;
@@ -8898,7 +9175,8 @@
             }
             AppState._damageContext = { attacker, defender };
             if (attacker.flashFireActive && move.type === 'fire') move.power = Math.floor(move.power * 1.5);
-            if (defender.currentHp === defender.maxHp && (defender.ability === 'multiscale' || defender.ability === 'shadow-shield')) move.power = Math.floor(move.power * 0.5);
+            // Multiscale / Shadow Shield halving is applied once, in
+            // getTypeMultiplier; halving move power here as well made it 1/4.
             if (defender.ability === 'sturdy' && defender.currentHp === defender.maxHp && move.power > 0) defender._sturdyEligible = true;
             const hpBefore = defender.currentHp;
             try {
@@ -8955,11 +9233,13 @@
             '0': 1, '1': 4/3, '2': 5/3, '3': 2, '4': 7/3, '5': 8/3, '6': 3
         };
 
-        function getEffectiveAccuracy(attacker, defender, baseAccuracy, attackerMoveName='') {
+        function getEffectiveAccuracy(attacker, defender, baseAccuracy, attackerMoveName='', attackerMove=null) {
             if (attacker?.ability === 'no-guard' || defender?.ability === 'no-guard') return 100;
             let mult = 1;
             const aStage = attacker?.statStages?.accuracy || 0;
-            const dStage = defender?.statStages?.evasion || 0;
+            // Keen Eye / Mind's Eye ignore the target's evasion stages.
+            const ignoresEvasion = ['keen-eye','minds-eye'].includes(normalizeBattleAbilityId(attacker?.ability));
+            const dStage = ignoresEvasion ? 0 : (defender?.statStages?.evasion || 0);
             const diff = Math.max(-6, Math.min(6, aStage - dStage));
             mult *= ACC_STAGE_MULTIPLIERS[String(diff)] || 1;
             const w = getEffectiveWeatherForBattle();
@@ -8971,7 +9251,8 @@
             if (w === 'rain' && rainAccurateMove) baseAccuracy = 100;
             let weatherAccuracy = 1;
             if (w === 'sun' && rainAccurateMove) weatherAccuracy = 0.5;
-            if (w === 'snow' && attackerMoveName === 'blizzard') weatherAccuracy = 1;
+            // Blizzard in snow bypasses the accuracy check entirely; that is
+            // handled by the outermost getEffectiveAccuracy wrapper below.
             return Math.min(100, Math.max(1, baseAccuracy * mult * weatherAccuracy));
         }
 
@@ -9047,13 +9328,17 @@
             return Math.random() < criticalChance(move, attacker);
         }
 
-        function getCritStat(pokemon, stat) {
+        // Critical hits ignore only the attacker's negative stat stages and
+        // the defender's positive stat stages; other stages still apply.
+        function getCritStat(pokemon, stat, role) {
             const prev = AppState._damageContext;
             AppState._damageContext = null;
             let value = getBattleStat(pokemon, stat);
             AppState._damageContext = prev;
             const stage = pokemon.statStages?.[stat] || 0;
-            if (stage !== 0) value /= stageMultiplier(stage);
+            if ((role === 'attacker' && stage < 0) || (role === 'defender' && stage > 0)) {
+                value /= stageMultiplier(stage);
+            }
             return value;
         }
 
@@ -9362,7 +9647,7 @@
         hadronEngine:'hadron-engine', orichalcumPulse:'orichalcum-pulse', vesselRuin:'vessel-of-ruin', beadsRuin:'beads-of-ruin',
         swordRuin:'sword-of-ruin', tabletsRuin:'tablets-of-ruin', ominousArmor:'armor-tailed',
         opportunist:'opportunist', myceliumMight:'mycelium-might', supremeOverlord:'supreme-overlord',
-        mindsEye:'mind\'s-eye', hospitable:'hospitality', supersweetSyrup:'supersweet-syrup',
+        mindsEye:'minds-eye', hospitable:'hospitality', supersweetSyrup:'supersweet-syrup',
         toxicChain:'toxic-chain', poisonPuppeteer:'poison-puppeteer',
         commander:'commander', embryo:'embody-aspect',
         threeSegment:'three-segment', zeroForming:'zero-to-hero',
@@ -9486,7 +9771,8 @@
             if (a === 'grass-pelt' && AppState.battle.terrain?.type === 'grassy') value *= 1.5;
         }
         if (stat === 'special-defense') {
-            if (a === 'ice-scales') value *= 0.5;
+            // Ice Scales halves special damage taken (applied in
+            // getTypeMultiplier); halving Special Defense here inverted it.
         }
         return value;
     };
@@ -9710,7 +9996,7 @@
         if (!isAbilitySuppressed(defender, attacker) && a === 'shadow-shield' && defender.currentHp === defender.maxHp) mult *= 0.5;
         if (!isAbilitySuppressed(defender, attacker) && a === 'water-absorb' && moveType === 'water') mult = 0;
         if (!isAbilitySuppressed(defender, attacker) && a === 'wonder-guard' && mult > 0 && mult <= 1) mult = 0;
-        if (attacker && ['scrappy','mind-s-eye'].includes(normAbility(attacker.ability)) && (moveType==='normal' || moveType==='fighting') && (defender.types||[]).includes('ghost') && mult===0) {
+        if (attacker && ['scrappy','minds-eye'].includes(normAbility(attacker.ability)) && (moveType==='normal' || moveType==='fighting') && (defender.types||[]).includes('ghost') && mult===0) {
             const otherTypes=(defender.types||[]).filter(t=>t!=='ghost');
             mult=otherTypes.reduce((m,t)=>m*(typeEffectiveness[moveType]?.[t] ?? 1),1);
         }
@@ -9876,9 +10162,9 @@
         if (!pokemon || !move) return p;
         const a=normAbility(pokemon.ability);
         if (a==='stall') p = -10;
-        if (a==='prankster' && move.damage_class==='status') p += 1;
+        // Prankster (+1) and Triage (+3) are applied once in the base
+        // getEffectiveMovePriority; adding them here again doubled them.
         if (a==='gale-wings' && move.type==='flying' && pokemon.currentHp===pokemon.maxHp && (move.priority||0)===0) p = 1;
-        if (a==='triage' && isHealingMove(move)) p += 3;
         if (a==='quash') p = -10;
         if (a==='mycelium-might' && move.damage_class==='status') p = -1;
         return p;
@@ -9886,14 +10172,31 @@
 
     // Accuracy effects.
     const _getEffectiveAccuracyAbility = getEffectiveAccuracy;
-    getEffectiveAccuracy = function(attacker,defender,baseAccuracy,attackerMoveName=''){
+    getEffectiveAccuracy = function(attacker,defender,baseAccuracy,attackerMoveName='',attackerMove=null){
         const a=normAbility(attacker?.ability), d=normAbility(defender?.ability);
         if (a==='no-guard' || d==='no-guard') return 100;
-        let result = _getEffectiveAccuracyAbility(attacker,defender,baseAccuracy,attackerMoveName);
-        if (a==='hustle') result *= 0.8;
-        if (a==='miracle-skin' && defender?.moves?.some?.(()=>false)) result = Math.min(result,50);
-        if (a==='keen-eye' || a==='mind-eye') { /* rank logic is handled in stage comparison */ }
-        if (d==='keen-eye' || d==='minds-eye') { /* handled below */ }
+        let result = _getEffectiveAccuracyAbility(attacker,defender,baseAccuracy,attackerMoveName,attackerMove);
+        const move = attackerMove
+            || (attacker?.moves || []).find(m => m?.nameEn === attackerMoveName)
+            || null;
+        // Hustle lowers accuracy of physical moves only.
+        if (a==='hustle' && move?.damage_class === 'physical') result *= 0.8;
+        // Miracle Skin caps the accuracy of status moves used against its
+        // holder at 50%. Self/ally/field status moves do not target it.
+        if (d==='miracle-skin' && move?.damage_class === 'status') {
+            const target = String(move.target || '').toLowerCase();
+            const nonOpponentTargets = new Set([
+                'user','users-field','user-and-allies','all-allies','ally','allies',
+                'ally-side','opponents-field','entire-field','users-or-ally','user-or-ally'
+            ]);
+            const targetsOpponent = target
+                ? !nonOpponentTargets.has(target)
+                : (typeof statusMoveTargetsOpposingPokemon === 'function'
+                    && statusMoveTargetsOpposingPokemon(attacker, attackerMoveName));
+            if (targetsOpponent) result = Math.min(result,50);
+        }
+        // Keen Eye / Mind's Eye evasion-stage ignoring is handled in the
+        // base getEffectiveAccuracy stage comparison.
         return Math.max(1,Math.min(100,result));
     };
 
@@ -10358,7 +10661,7 @@
 
         // Substitute blocks non-sound moves aimed at the holder. Sound moves pass through.
         const selectedIsSound = !!selected.isSound || ['boomburst','hyper-voice','overdrive','snarl','bug-buzz','parting-shot','roar','whistle','sing','perish-song'].includes(moveName);
-        const hitsExistingSubstitute = defender.substituteHp > 0 && !selectedIsSound && normalizeBattleAbilityId(attacker.ability) !== 'infiltrator';
+        const hitsExistingSubstitute = defender.substituteHp > 0 && !moveBypassesSubstitute(attacker, selected);
         // Substitute only blocks status moves that directly target the opposing Pokemon.
         // Self-targeting boosts such as Swords Dance, recovery moves, and side/field
         // effects must still work while the opponent is behind a Substitute. Taunt is
@@ -10959,16 +11262,29 @@
                 else if (type === 'grass') setTerrain('grassy');
                 else if (type === 'psychic') setTerrain('psychic');
                 else if (type === 'fairy') setTerrain('misty');
-                else if (type === 'fighting') changeStatStage(attacker,'attack',1);
-                else if (type === 'poison') changeStatStage(attacker,'special-attack',1);
-                else if (type === 'ground') changeStatStage(attacker,'special-defense',1);
-                else if (type === 'flying') changeStatStage(attacker,'speed',1);
-                else if (type === 'bug') changeStatStage(defender,'special-attack',-1);
-                else if (type === 'ghost') changeStatStage(defender,'defense',-1);
-                else if (type === 'dragon') changeStatStage(defender,'attack',-1);
-                else if (type === 'dark') changeStatStage(defender,'special-defense',-1);
-                else if (type === 'steel') changeStatStage(attacker,'defense',1);
-                else if (type === 'normal') changeStatStage(defender,'speed',-1);
+                else {
+                    // Stat-stage Max Move effects apply on every successful use
+                    // (e.g. three Max Quakes raise Sp. Def three times, up to +6).
+                    const statEffects = {
+                        fighting:[attacker,'attack',1], poison:[attacker,'special-attack',1],
+                        ground:[attacker,'special-defense',1], flying:[attacker,'speed',1],
+                        bug:[defender,'special-attack',-1], ghost:[defender,'defense',-1],
+                        dragon:[defender,'attack',-1], dark:[defender,'special-defense',-1],
+                        steel:[attacker,'defense',1], normal:[defender,'speed',-1]
+                    };
+                    const effect = statEffects[type];
+                    if (effect) {
+                        const [target, stat, delta] = effect;
+                        const before = Number(target.statStages?.[stat]) || 0;
+                        changeStatStage(target, stat, delta, delta < 0 ? attacker : target);
+                        const after = Number(target.statStages?.[stat]) || 0;
+                        const statName = STAT_NAMES[stat] || stat;
+                        if (after > before) msg = `${target.name} の ${statName}が ${after - before >= 2 ? 'ぐーんと ' : ''}あがった！`;
+                        else if (after < before) msg = `${target.name} の ${statName}が ${before - after >= 2 ? 'がくっと ' : ''}さがった！`;
+                        else msg = `${target.name} の ${statName}は これ以上 ${delta > 0 ? 'あがらない' : 'さがらない'}！`;
+                        updateBattleStatStageDisplays();
+                    }
+                }
                 if (!msg) msg = 'ダイマックスわざの追加効果！';
             } else if (!msg && move._isGmaxMove) {
                 // Unknown G-Max secondary effects must not inherit the ordinary Max Move effect.
@@ -10992,7 +11308,7 @@
                 if (can) {
                     const active = btn.dataset.active === 'true';
                     btn.textContent = active ? 'ダイマックス予約中' : 'ダイマックス';
-                    btn.className = active ? 'bg-red-800 text-white text-xs px-2 py-1 rounded border border-red-200 animate-pulse' : 'bg-red-600 text-white text-xs px-2 py-1 rounded border border-red-300';
+                    btn.className = active ? 'bg-red-800 text-white text-xs px-2 py-1 rounded border border-red-200 animate-pulse disabled:opacity-50 disabled:cursor-not-allowed' : 'bg-red-600 text-white text-xs px-2 py-1 rounded border border-red-300 disabled:opacity-50 disabled:cursor-not-allowed';
                 } else {
                     btn.dataset.active = 'false';
                 }
@@ -11020,13 +11336,16 @@
                     if (canShowEffectiveness) {
                         const currentDefender = AppState.enemyTeam?.[AppState.battle.enemyActiveIdx];
                         const mult = currentDefender
-                            ? getTypeMultiplier(transformed.type, currentDefender, p, transformed)
+                            ? getPureTypeEffectiveness(transformed.type, currentDefender, p, transformed)
                             : 1;
-                        const label = document.createElement('span');
-                        label.className = 'text-[0.6rem] bg-black/40 px-1 rounded';
-                        label.textContent = getEffectivenessLabel(mult);
-                        const ppSpan = [...button.querySelectorAll('span')].find(sp => /PP:/.test(sp.textContent));
-                        button.insertBefore(label, ppSpan || null);
+                        const effectText = getEffectivenessLabel(mult);
+                        if (effectText) {
+                            const label = document.createElement('span');
+                            label.className = 'text-[0.6rem] bg-black/40 px-1 rounded';
+                            label.textContent = effectText;
+                            const ppSpan = [...button.querySelectorAll('span')].find(sp => /PP:/.test(sp.textContent));
+                            button.insertBefore(label, ppSpan || null);
+                        }
                     }
                 });
             }
@@ -11081,7 +11400,8 @@
                     token: attacker._dynamaxMoveEffectToken,
                     move: {...transformed},
                     defender,
-                    attackerSide
+                    attackerSide,
+                    resolution: attacker._lastMoveResolution ? {...attacker._lastMoveResolution} : null
                 };
             }
             return result;
@@ -11421,7 +11741,7 @@
                 console.error('Simulator UI initialization failed:', error);
                 // Keep the core search available even if saved-team storage fails.
                 bindPokemonSearchHandlers();
-                setSaveStatus(`保存機能の初期化に失敗しました：${error.message || error}`, true);
+                setSaveStatus(`保存機能の初期化に失敗しました：${describeTeamStorageError(error)}`, true);
                 alert('保存機能の初期化に失敗しました。ポケモン検索などは利用できますが、ページを再読み込みしてください。');
             }
         });
@@ -11474,9 +11794,10 @@
             return true;
         }
 
-        // Estimate whether Terastallization would be valuable defensively against the
-        // move the player has selected for this turn. This is evaluated before either
-        // Pokemon acts, so a type immunity can genuinely make the attack deal no damage.
+        // Estimate whether Terastallization would be valuable defensively against
+        // an incoming move. Callers must not pass the player's simultaneously
+        // selected move; with incomingMove=null this safely returns null and
+        // shouldEnemyTerastallize falls back to offensive / low-HP reasons.
         function evaluateEnemyDefensiveTera(enemy, incomingAttacker, incomingMove) {
             if (!enemy || !incomingAttacker || !incomingMove || enemy.currentHp <= 0 || enemy.isTerastallized) return null;
             if (incomingMove.damage_class === 'status' || Number(incomingMove.power || 0) <= 0) return null;
@@ -11661,7 +11982,9 @@
             if (isTeraBlast) {
                 move.type = teraType;
                 if (teraType === 'stellar') move.power = 100;
-                move.damage_class = getBattleStat(attacker, 'attack') > getBattleStat(attacker, 'special-attack') ? 'physical' : 'special';
+                // Category follows the raw Attack / Special Attack stats,
+                // ignoring stat stages, burn and other battle modifiers.
+                move.damage_class = (Number(attacker.stats?.attack) || 0) > (Number(attacker.stats?.['special-attack']) || 0) ? 'physical' : 'special';
             }
 
             // A context belongs to the entire move, so a multi-hit move receives its
@@ -11743,8 +12066,8 @@
                     const active = ultraBurstBtn.dataset.active === 'true';
                     ultraBurstBtn.textContent = active ? 'ウルトラバースト予約中' : 'ウルトラバースト';
                     ultraBurstBtn.className = active
-                        ? 'bg-amber-700 text-white text-xs px-2 py-1 rounded border border-amber-200 animate-pulse'
-                        : 'bg-amber-500 hover:bg-amber-400 text-white text-xs px-2 py-1 rounded border border-amber-200';
+                        ? 'bg-amber-700 text-white text-xs px-2 py-1 rounded border border-amber-200 animate-pulse disabled:opacity-50 disabled:cursor-not-allowed'
+                        : 'bg-amber-500 hover:bg-amber-400 text-white text-xs px-2 py-1 rounded border border-amber-200 disabled:opacity-50 disabled:cursor-not-allowed';
                 } else {
                     ultraBurstBtn.dataset.active = 'false';
                 }
@@ -11755,7 +12078,7 @@
                 if (canTera) {
                     const active = teraBtn.dataset.active === 'true';
                     teraBtn.textContent = active ? `テラスタル予約中（${getTypeName(getConfiguredTeraType(pokemon))}）` : `テラスタル（${getTypeName(getConfiguredTeraType(pokemon))}）`;
-                    teraBtn.className = active ? 'bg-cyan-800 text-white text-xs px-2 py-1 rounded border border-cyan-200 animate-pulse' : 'bg-cyan-600 text-white text-xs px-2 py-1 rounded border border-cyan-300';
+                    teraBtn.className = active ? 'bg-cyan-800 text-white text-xs px-2 py-1 rounded border border-cyan-200 animate-pulse disabled:opacity-50 disabled:cursor-not-allowed' : 'bg-cyan-600 text-white text-xs px-2 py-1 rounded border border-cyan-300 disabled:opacity-50 disabled:cursor-not-allowed';
                 } else {
                     teraBtn.dataset.active = 'false';
                 }
@@ -12693,11 +13016,11 @@
         }
 
         const _chargeGetEffectiveAccuracyBase = getEffectiveAccuracy;
-        getEffectiveAccuracy = function(attacker, defender, baseAccuracy, attackerMoveName='') {
+        getEffectiveAccuracy = function(attacker, defender, baseAccuracy, attackerMoveName='', attackerMove=null) {
             if (attackerMoveName === 'toxic' && (attacker?.types || []).includes('poison')) return 100;
             if (hasActiveSureHitLock(attacker, defender)) return 100;
             if (defender?._semiInvulnerable && !canHitSemiInvulnerable(attacker, defender, attackerMoveName)) return 0;
-            return _chargeGetEffectiveAccuracyBase(attacker, defender, baseAccuracy, attackerMoveName);
+            return _chargeGetEffectiveAccuracyBase(attacker, defender, baseAccuracy, attackerMoveName, attackerMove);
         };
 
         const _chargeAbilityMovePowerBase = abilityMovePowerMultiplier;
@@ -13349,7 +13672,18 @@
                 if (pending && Number(pending.token) > tokenBefore) {
                     delete attacker._pendingDynamaxMoveEffect;
                     try {
-                        applyDynamaxMoveEffect(attacker, pending.defender, pending.move, pending.attackerSide);
+                        // Re-fetch the live active Pokémon: a checkpoint rollback
+                        // during the move can replace team objects, and applying
+                        // the effect to the stale reference would lose it (the
+                        // stat raise would silently not accumulate).
+                        const liveTeam = attackerSide === 'player' ? AppState.team : AppState.enemyTeam;
+                        const liveIdx = attackerSide === 'player' ? AppState.battle.playerActiveIdx : AppState.battle.enemyActiveIdx;
+                        const liveAttacker = liveTeam?.[liveIdx];
+                        const effectAttacker = (liveAttacker && liveAttacker !== attacker
+                            && liveAttacker.id === attacker.id && liveAttacker.name === attacker.name
+                            && liveAttacker.isDynamaxed) ? liveAttacker : attacker;
+                        if (pending.resolution) effectAttacker._lastMoveResolution = pending.resolution;
+                        applyDynamaxMoveEffect(effectAttacker, pending.defender, pending.move, pending.attackerSide);
                     } catch (effectError) {
                         console.error('Max Move secondary effect failed:', effectError);
                         logMsg('ダイマックスわざの追加効果を処理できなかった！');
@@ -14882,7 +15216,7 @@
         window.addEventListener('DOMContentLoaded', setupOnlineUI, {once:true});
         window.addEventListener('DOMContentLoaded', () => {
             if (DOM?.battle?.btnRun) DOM.battle.btnRun.onclick = () => {
-                if (!ONLINE_SESSION) { if (confirm('勝負から逃げ出しますか？')) location.reload(); return; }
+                if (!ONLINE_SESSION) { if (confirm('勝負から逃げ出しますか？')) surrenderBattle(); return; }
                 if (confirm('フレンド対戦を終了してルームから退出しますか？')) onlineLeaveRoom();
             };
         }, {once:true});
@@ -15904,6 +16238,9 @@
         activateIntimidate = async function(side, ...args) {
             const p = activePokemonForSide(side);
             if (!p) return;
+            // Only consume the entry token when Intimidate can actually fire,
+            // so gaining Intimidate later (e.g. Mega Evolution) still works.
+            if (normalizeBattleAbilityId(p.ability) !== 'intimidate') return;
             const token = Number(p._battleEntryToken) || 0;
             if (p._intimidateAppliedEntryToken === token) return;
             p._intimidateAppliedEntryToken = token;
@@ -16129,16 +16466,21 @@
             return result;
         };
 
-        // Thunder and Hurricane cannot miss in rain (including Primordial Sea).
-        // Keep the semi-invulnerable check in the preceding accuracy wrapper intact.
+        // Thunder and Hurricane cannot miss in rain (including Primordial Sea),
+        // and Blizzard cannot miss in snow: the accuracy check is skipped, so
+        // evasion stages and accuracy modifiers do not apply. Semi-invulnerable
+        // targets are still protected by the preceding accuracy wrapper.
         const _getEffectiveAccuracyBeforeRainGuarantee = getEffectiveAccuracy;
-        getEffectiveAccuracy = function(attacker, defender, baseAccuracy, attackerMoveName='') {
+        getEffectiveAccuracy = function(attacker, defender, baseAccuracy, attackerMoveName='', attackerMove=null) {
             const moveName = String(attackerMoveName || '').toLowerCase();
             const weather = getEffectiveWeatherForBattle();
-            if (['rain','primal-rain'].includes(weather)
-                && ['thunder','hurricane'].includes(moveName)
-                && !defender?._semiInvulnerable) return 100;
-            return _getEffectiveAccuracyBeforeRainGuarantee(attacker, defender, baseAccuracy, attackerMoveName);
+            const canReachTarget = !defender?._semiInvulnerable
+                || (typeof canHitSemiInvulnerable === 'function'
+                    && canHitSemiInvulnerable(attacker, defender, moveName));
+            if (canReachTarget
+                && ((['rain','primal-rain'].includes(weather) && ['thunder','hurricane'].includes(moveName))
+                    || (weather === 'snow' && moveName === 'blizzard'))) return 100;
+            return _getEffectiveAccuracyBeforeRainGuarantee(attacker, defender, baseAccuracy, attackerMoveName, attackerMove);
         };
 
         // Endure remains active through all hits in the turn, but not through residual
@@ -16303,7 +16645,7 @@
         function getMoveAttackStatForDamage(attacker, defender, move, critical = false) {
             const name = String(move?.nameEn || '').toLowerCase().replace(/_/g, '-');
             if (move?.damage_class === 'special') {
-                return critical ? getCritStat(attacker, 'special-attack') : getBattleStat(attacker, 'special-attack');
+                return critical ? getCritStat(attacker, 'special-attack', 'attacker') : getBattleStat(attacker, 'special-attack');
             }
             const attackModifier = getAttackModifierMultiplierForMoveUser(attacker);
             if (name === 'body-press') {
@@ -16333,7 +16675,7 @@
                 const targetAttack = (Number(defender?.stats?.attack) || 1) * stageMultiplier(targetAttackStage);
                 return Math.max(1, targetAttack * attackModifier);
             }
-            return critical ? getCritStat(attacker, 'attack') : getBattleStat(attacker, 'attack');
+            return critical ? getCritStat(attacker, 'attack', 'attacker') : getBattleStat(attacker, 'attack');
         }
 
         // Refresh Paradox state after battle start, switches, field changes and residuals.
@@ -18000,9 +18342,7 @@
             if (DOM.battle.btnTera) DOM.battle.btnTera.classList.add('hidden');
             if (DOM.battle.btnUltraBurst) DOM.battle.btnUltraBurst.classList.add('hidden');
             document.getElementById('btnReturnBuilder')?.addEventListener('click', returnToBuilder);
-            setTimeout(() => {
-                if (document.getElementById('screenBattle') && !document.getElementById('screenBattle').classList.contains('hidden')) returnToBuilder();
-            }, 1800);
+            // Stay on the result screen until the player presses the button.
             if (ONLINE_SESSION?.role === 'host' && typeof onlinePublishBattleSnapshot === 'function') {
                 try { await onlinePublishBattleSnapshot(true); } catch (error) { console.warn('Final double-faint snapshot failed:', error); }
             }
