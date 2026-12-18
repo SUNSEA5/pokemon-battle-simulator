@@ -15880,6 +15880,26 @@
             });
         }
 
+        // Turn-action writes are only allowed by the database rules while
+        // meta/phase is 'battle'. Right after battle start that phase change
+        // may not have propagated to the writer yet, so a fast first selection
+        // can be rejected with PERMISSION_DENIED. Retry briefly instead of
+        // failing the whole turn.
+        async function onlineSetTurnActionWithRetry(firebase, path, payload, label) {
+            for (let attempt = 0; attempt < 8; attempt++) {
+                try {
+                    await firebase.set(firebase.ref(firebase.database, path), payload);
+                    return;
+                } catch (error) {
+                    const denied = error?.code === 'PERMISSION_DENIED'
+                        || /PERMISSION_DENIED|Permission denied/i.test(String(error?.message || error));
+                    if (!denied || attempt === 7) throw error;
+                    onlineDiag(`${label}:write-denied-retry`, `attempt=${attempt + 1}`);
+                    await new Promise(done => setTimeout(done, 800));
+                }
+            }
+        }
+
         async function onlineSubmitGuestAction(playerAction) {
             if (!ONLINE_SESSION || ONLINE_SESSION.role !== 'guest') return;
             if (AppState.battle.isAnimating || AppState.battle.forcedSwitch || ONLINE_SESSION.waitingForSnapshot || ONLINE_SESSION.actionPending) return;
@@ -15920,7 +15940,7 @@
                     sentAt: Date.now()
                 });
                 onlineDiag('guest:write-start', `turn=${turn}, action=${playerAction?.type}`);
-                await firebase.set(firebase.ref(firebase.database, onlineRoomPath(`turns/${turn}/guestAction`)), payload);
+                await onlineSetTurnActionWithRetry(firebase, onlineRoomPath(`turns/${turn}/guestAction`), payload, 'guest');
                 onlineDiag('guest:write-ok', `turn=${turn}`);
                 ONLINE_SESSION.submittedTurn = turn;
                 ONLINE_SESSION.waitingForSnapshot = true;
@@ -16005,8 +16025,8 @@
             // hostAction/liveEvents after the reveal, as before.
             const hostSalt = onlineRandomSalt();
             const hostCommitment = await onlineCommitmentHash({turn, action:hostAction, gimmicks, salt:hostSalt});
-            await firebase.set(firebase.ref(firebase.database, `${turnRoot}/hostAction`),
-                onlineCleanForDatabase({turn, committed:true, commitment:hostCommitment, committedAt:Date.now()}));
+            await onlineSetTurnActionWithRetry(firebase, `${turnRoot}/hostAction`,
+                onlineCleanForDatabase({turn, committed:true, commitment:hostCommitment, committedAt:Date.now()}), 'host');
             onlineDiag('host:hostAction-committed', `turn=${turn}`);
             await firebase.update(firebase.ref(firebase.database, onlineRoomPath('meta')), {awaitingTurn:turn, actionStatus:'waiting-guest'});
             onlineDiag('host:awaiting-guest', `turn=${turn}`);
@@ -16529,6 +16549,12 @@
             if (!guestSelection) { if (DOM.preview.confirm) DOM.preview.confirm.disabled = false; return; }
             AppState.previewSelectedEnemy = guestSelection;
             AppState.battleSettings = deepClone((await firebase.get(firebase.ref(firebase.database, onlineRoomPath('settings')))).val() || AppState.battleSettings);
+            // Publish phase='battle' BEFORE the battle screen becomes playable.
+            // The database rules only allow turn-action writes during the battle
+            // phase, so a fast first move selection during the start animation
+            // was rejected with PERMISSION_DENIED and stalled the match. The
+            // guest still waits for the authoritative state snapshot below.
+            await firebase.update(firebase.ref(firebase.database, onlineRoomPath('meta')), {phase:'battle', actionStatus:'ready'});
             const battleStartPromise = _startBattleFromPreviewBeforeOnline();
             // The guest's selection has been received and the shared battle screen is
             // now visible on the host. Start the battle theme at this transition.
@@ -16537,7 +16563,6 @@
                 startBattleBgm();
             }
             await battleStartPromise;
-            await firebase.update(firebase.ref(firebase.database, onlineRoomPath('meta')), {phase:'battle', actionStatus:'ready'});
             await onlinePublishBattleSnapshot(false);
             onlineSetRoomStatus('対戦開始！友だちとターンごとに行動を選びます。');
         };
