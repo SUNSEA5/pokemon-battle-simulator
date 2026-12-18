@@ -1586,12 +1586,31 @@
         }
 
         async function updateSelectedTeam() {
+            // Two-step in-page confirmation (see armOrConfirmTwoStep below),
+            // armed synchronously from the selected id + name before any
+            // await so a fast double-click cannot slip past the first step.
+            const selectedId = DOM.builder.savedTeamSelect?.value || '';
+            if (!selectedId) {
+                resetTwoStepConfirm(DOM.builder.updateTeam);
+                setSaveStatus('更新する保存済み構築を選択してください。', true);
+                return;
+            }
+            const newName = String(DOM.builder.saveName?.value || '').trim();
+            if (!newName) {
+                resetTwoStepConfirm(DOM.builder.updateTeam);
+                setSaveStatus('構築名を入力してください。', true);
+                return;
+            }
+            if (!armOrConfirmTwoStep(DOM.builder.updateTeam, `update-team:${selectedId}:${newName}`, '本当に更新する？')) {
+                const selectedLabel = DOM.builder.savedTeamSelect?.selectedOptions?.[0]?.textContent || '';
+                setSaveStatus(`選択中の保存済み構築（${selectedLabel}）を現在の6体・対戦設定で上書き更新しますか？更新する場合は数秒以内にもう一度「本当に更新する？」を押してください。`, true);
+                return;
+            }
             try {
                 const current = await getSelectedSavedTeam();
-                if (!current) { setSaveStatus('更新する保存済み構築を選択してください。', true); return; }
-                const newName = String(DOM.builder.saveName?.value || current.name || '').trim();
-                if (!newName) { setSaveStatus('構築名を入力してください。', true); return; }
-                if (!confirm(`「${current.name}」を現在の6体・対戦設定で更新しますか？`)) return;
+                // Selection changed while fetching: do not overwrite a team
+                // the user did not confirm.
+                if (!current || current.id !== selectedId) { setSaveStatus('更新する保存済み構築が見つかりません。', true); return; }
                 const record = {
                     ...current,
                     name: newName,
@@ -1609,14 +1628,23 @@
         }
 
         async function renameSelectedTeam() {
+            // In-page rename: the new name is taken from the existing
+            // 構築名 input instead of a native prompt() (auto-cancelled by
+            // some automated/headless browsers). Selecting a saved team
+            // fills that input with its current name, so the user edits it
+            // and then presses 名前変更.
+            const selectedId = DOM.builder.savedTeamSelect?.value || '';
+            if (!selectedId) { setSaveStatus('名前を変更する構築を選択してください。', true); return; }
+            const name = String(DOM.builder.saveName?.value || '').trim();
+            if (!name) { setSaveStatus('構築名を空にはできません。構築名欄に新しい名前を入力してください。', true); return; }
             try {
                 const current = await getSelectedSavedTeam();
-                if (!current) { setSaveStatus('名前を変更する構築を選択してください。', true); return; }
-                const suggested = String(DOM.builder.saveName?.value || current.name || '');
-                const nextName = prompt('新しい構築名を入力してください。', suggested);
-                if (nextName === null) return;
-                const name = nextName.trim();
-                if (!name) { setSaveStatus('構築名を空にはできません。', true); return; }
+                if (!current || current.id !== selectedId) { setSaveStatus('名前を変更する構築が見つかりません。', true); return; }
+                if (name === String(current.name || '').trim()) {
+                    setSaveStatus(`構築名欄を新しい名前に書き換えてから、もう一度「名前変更」を押してください（現在：「${current.name}」）。`, true);
+                    if (DOM.builder.saveName) { DOM.builder.saveName.focus(); DOM.builder.saveName.select?.(); }
+                    return;
+                }
                 current.name = name;
                 current.savedAt = new Date().toISOString();
                 await enqueueTeamStorageWrite(() => teamStoragePut('teams', current));
@@ -1751,15 +1779,30 @@
         }
 
         async function deleteSelectedDraft() {
+            // Two-step in-page confirmation, armed synchronously from the
+            // selected id before any await (same pattern as the saved-team
+            // delete). The previous native confirm() was auto-cancelled by
+            // some automated/headless browsers, making this button look
+            // unresponsive there.
+            const selectedId = DOM.builder.savedDraftSelect?.value || '';
+            if (!selectedId || selectedId === 'active') {
+                resetTwoStepConfirm(DOM.builder.deleteDraft);
+                setSaveStatus('削除する退避データを選択してください。', true);
+                return;
+            }
+            if (!armOrConfirmTwoStep(DOM.builder.deleteDraft, `delete-draft:${selectedId}`, '本当に削除する？')) {
+                const selectedLabel = DOM.builder.savedDraftSelect?.selectedOptions?.[0]?.textContent || '';
+                setSaveStatus(`選択中の退避データ（${selectedLabel}）を削除しますか？削除する場合は数秒以内にもう一度「本当に削除する？」を押してください。この操作は取り消せません。`, true);
+                return;
+            }
             try {
-                const id = DOM.builder.savedDraftSelect?.value;
-                if (!id) { setSaveStatus('削除する退避データを選択してください。', true); return; }
-                const record = await teamStorageGet('drafts', id);
-                if (!record || id === 'active') { setSaveStatus('退避データが見つかりません。', true); return; }
-                if (!confirm(`退避データ「${record.name || '名称未設定'}」を削除しますか？`)) return;
-                await teamStorageDelete('drafts', id);
+                const record = await teamStorageGet('drafts', selectedId);
+                // Selection changed while fetching: do not delete a draft
+                // the user did not confirm.
+                if (!record || record.id !== selectedId) { setSaveStatus('退避データが見つかりません。', true); return; }
+                await teamStorageDelete('drafts', selectedId);
                 await refreshSavedDraftSelect();
-                setSaveStatus('退避データを削除しました。');
+                setSaveStatus(`退避データ「${record.name || '名称未設定'}」を削除しました。`);
             } catch (error) {
                 console.error('Draft delete failed:', error);
                 setSaveStatus(`退避データを削除できませんでした：${describeTeamStorageError(error)}`, true);
@@ -3138,10 +3181,14 @@
             if(DOM.builder.savedTeamSelect) DOM.builder.savedTeamSelect.onchange = async () => {
                 // Changing the selection (including via keyboard, which the
                 // document-click disarm does not see) cancels a pending
-                // two-step delete confirmation.
+                // two-step delete/update confirmation.
                 resetTwoStepConfirm(DOM.builder.deleteTeam);
+                resetTwoStepConfirm(DOM.builder.updateTeam);
                 const selected = await getSelectedSavedTeam().catch(() => null);
                 if (selected && DOM.builder.saveName) DOM.builder.saveName.value = selected.name || '';
+            };
+            if(DOM.builder.savedDraftSelect) DOM.builder.savedDraftSelect.onchange = () => {
+                resetTwoStepConfirm(DOM.builder.deleteDraft);
             };
             refreshSavedTeamSelect();
             refreshSavedDraftSelect();
@@ -3329,7 +3376,16 @@
 
             if(DOM.preview.cancel) DOM.preview.cancel.onclick = () => {
                 if (ONLINE_SESSION) {
-                    if (confirm('オンラインルームから退出しますか？')) onlineLeaveRoom();
+                    // Two-step in-page confirmation instead of native
+                    // confirm() (auto-cancelled by some automated/headless
+                    // browsers, which made this button look unresponsive).
+                    if (!armOrConfirmTwoStep(DOM.preview.cancel, 'online-leave-preview', '本当に退出する？')) {
+                        if (typeof onlineSetRoomStatus === 'function') {
+                            onlineSetRoomStatus('オンラインルームから退出しますか？退出する場合は数秒以内にもう一度「本当に退出する？」を押してください。');
+                        }
+                        return;
+                    }
+                    onlineLeaveRoom();
                     return;
                 }
                 returnToBuilder();
@@ -4503,14 +4559,16 @@
             DOM.screens.preview.classList.add('hidden');
             DOM.screens.battle.classList.remove('hidden');
 
-            // Opening send-outs are deliberately staged: enemy first, then player.
+            // Opening send-out logs/cries are staged: enemy first, then player.
             // Suppress the normal render hook while the two initial cries are played
             // in sequence, otherwise the first battle render would start both at once.
+            // Both sprites stay visible from the first render, though: hiding the
+            // player's sprite until its cry (about 3 seconds with the sleep
+            // scaling) looked like a missing-sprite bug on the opening screen.
             if (typeof BattleAudio !== 'undefined') BattleAudio.initialSendoutStaggerActive = true;
             renderBattleUI();
             const openingEnemy = AppState.enemyTeam[0];
             const openingPlayer = AppState.team[0];
-            if (DOM?.battle?.player?.sprite) DOM.battle.player.sprite.classList.add('opacity-0');
 
             if (isKurokoDifficulty()) {
                 logMsg(`${AppState.runtimeDifficulty === 'kuroko_pro' ? '戦略探索AI くろこ++' : AppState.runtimeDifficulty === 'kuroko_plus' ? '超上級AI くろこ+' : '最強AI くろこ'}は ランクマッチ用の構築で 挑戦してきた！`);
@@ -4521,7 +4579,6 @@
             await playPokemonCryInSequence(openingEnemy, 'enemy', 1900);
             await sleep(250);
 
-            if (DOM?.battle?.player?.sprite) DOM.battle.player.sprite.classList.remove('opacity-0');
             logMsg(`ゆけっ！ ${openingPlayer.name}！`);
             await playPokemonCryInSequence(openingPlayer, 'player', 1900);
 
@@ -4744,14 +4801,14 @@
             if(DOM.battle.player.name) DOM.battle.player.name.innerText = pActive.name;
             if(DOM.battle.player.types) DOM.battle.player.types.innerHTML = pActive.types.map(t => createTypeBadge(t)).join('') + (pActive.isTerastallized ? `<span class="text-[10px] font-bold text-cyan-700 bg-cyan-100 border border-cyan-300 rounded px-1 py-0.5">テラスタル：${getTypeName(pActive.teraType || pActive.types[0])}</span>` : '');
             if(DOM.battle.player.status) DOM.battle.player.status.innerText = getStatusLabel(pActive);
-            if(DOM.battle.player.sprite) { DOM.battle.player.sprite.src = pActive.spriteBack; DOM.battle.player.sprite.classList.remove('opacity-0', 'anim-faint'); }
+            if(DOM.battle.player.sprite) { DOM.battle.player.sprite.src = pActive.spriteBack || pActive.spriteFront || ''; DOM.battle.player.sprite.classList.remove('opacity-0', 'anim-faint'); }
             updateHpBar(pActive, DOM.battle.player);
             updateSubstituteVisual(pActive, 'player');
 
             if(DOM.battle.enemy.name) DOM.battle.enemy.name.innerText = eActive.name;
             if(DOM.battle.enemy.types) DOM.battle.enemy.types.innerHTML = eActive.types.map(t => createTypeBadge(t)).join('') + (eActive.isTerastallized ? `<span class="text-[10px] font-bold text-cyan-700 bg-cyan-100 border border-cyan-300 rounded px-1 py-0.5">テラスタル：${getTypeName(eActive.teraType || eActive.types[0])}</span>` : '');
             if(DOM.battle.enemy.status) DOM.battle.enemy.status.innerText = getStatusLabel(eActive);
-            if(DOM.battle.enemy.sprite) { DOM.battle.enemy.sprite.src = eActive.spriteFront; DOM.battle.enemy.sprite.classList.remove('opacity-0', 'anim-faint'); }
+            if(DOM.battle.enemy.sprite) { DOM.battle.enemy.sprite.src = eActive.spriteFront || eActive.spriteBack || ''; DOM.battle.enemy.sprite.classList.remove('opacity-0', 'anim-faint'); }
             updateHpBar(eActive, DOM.battle.enemy);
             updateSubstituteVisual(eActive, 'enemy');
             updateBattleFieldStatus();
@@ -4817,7 +4874,19 @@
             fs.special.textContent = AppState.battle.trickRoomTurns > 0 ? `トリックルーム（残り${AppState.battle.trickRoomTurns}ターン）` : 'なし';
             fs.player.textContent = formatBattleFieldSide('player');
             fs.enemy.textContent = formatBattleFieldSide('enemy');
-            fs.turn.textContent = String(AppState.battle.turn || 0);
+            // AppState.battle.turn counts *resolved* turns: it is 0 during
+            // the first command selection and only increments when the
+            // selected actions start resolving. Showing it raw made the
+            // header lag one turn behind while choosing commands (Turn 1
+            // throughout the second selection, etc.). Display the turn
+            // being played instead: +1 while waiting for a command, the
+            // raw value while resolving / during a forced switch / after
+            // the battle has ended.
+            const resolvedTurns = Number(AppState.battle.turn) || 0;
+            const awaitingCommand = !AppState.battle.isAnimating
+                && !AppState.battle.forcedSwitch
+                && !AppState.battle._battleEnded;
+            fs.turn.textContent = String(Math.max(1, resolvedTurns + (awaitingCommand ? 1 : 0)));
             const items = [['weather',fs.weather],['terrain',fs.terrain],['special',fs.special],['player',fs.player],['enemy',fs.enemy],['turn',fs.turn]];
             items.forEach(([key, element]) => {
                 const chip = element?.parentElement;
