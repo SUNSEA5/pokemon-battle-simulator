@@ -15162,7 +15162,7 @@
 
         function onlinePlayLiveGuestEvent(event) {
             if (ONLINE_SESSION?.role !== 'guest' || !event) return;
-            const message = String(event.text || '').trim();
+            const message = onlineFlipLogTextForGuest(String(event.text || '').trim());
             if (!message && !event.stateOnly) return;
             const battleBefore = AppState.battle || (AppState.battle = {});
             const oldPlayerIndex = Number(battleBefore.playerActiveIdx) || 0;
@@ -15369,16 +15369,51 @@
             const enemyLost = (AppState.enemyTeam || []).length > 0 && AppState.enemyTeam.every(p => Number(p.currentHp) <= 0);
             if (!playerLost && !enemyLost) return false;
             const won = enemyLost;
+            AppState.battle._battleEnded = true;
+            AppState.battle.isAnimating = false;
+            // Disable battle controls BEFORE creating the return button:
+            // enableControls(false) disables every button inside the moves
+            // container, which previously left 構築画面へ戻る unclickable
+            // and trapped the guest on the result screen.
+            enableControls(false);
             if (DOM.battle.moves) {
                 DOM.battle.moves.innerHTML = '<button id="btnReturnBuilder" class="col-span-2 bg-blue-600 hover:bg-blue-500 text-white rounded font-bold text-lg border-2 border-blue-400 p-2">構築画面へ戻る</button>';
-                document.getElementById('btnReturnBuilder')?.addEventListener('click', returnToBuilder);
+                document.getElementById('btnReturnBuilder')?.addEventListener('click', () => {
+                    if (ONLINE_SESSION) onlineLeaveRoom();
+                    else returnToBuilder();
+                });
             }
             DOM.battle.btnSwitch?.classList.add('hidden');
             DOM.battle.btnRun?.classList.add('hidden');
             DOM.battle.btnMega?.classList.add('hidden');
-            enableControls(false);
+            const turnIndicator = document.getElementById('turnIndicator');
+            if (turnIndicator) turnIndicator.textContent = '対戦終了';
+            updateBattleFieldStatus();
             if (DOM.battle.msg) DOM.battle.msg.textContent = won ? '相手のポケモンをすべてたおした！ 勝負に勝った！' : '手持ちのポケモンがもういない！ 勝負に負けた！';
+            onlineSetRoomStatus(won ? '対戦に勝ちました。' : '対戦に負けました。');
             return true;
+        }
+
+        // Battle logs are authored from the host's perspective. Flip the
+        // side-specific phrasing before showing them to the guest so the
+        // log does not claim the guest sent out the host's Pokemon or won
+        // a battle they lost.
+        function onlineFlipLogTextForGuest(text) {
+            let out = String(text || '');
+            out = out.replace(/あいては (.+?) を繰り出した！/g, '\u0001$1\u0002');
+            out = out.replace(/ゆけっ！ (.+?)！/g, 'あいては $1 を繰り出した！');
+            out = out.replace(/\u0001(.+?)\u0002/g, 'ゆけっ！ $1！');
+            out = out.replace(/あいては (.+?) をひっこめた！/g, '\u0003$1\u0004');
+            out = out.replace(/もどれ！ (.+?)！/g, 'あいては $1 をひっこめた！');
+            out = out.replace(/\u0003(.+?)\u0004/g, 'もどれ！ $1！');
+            out = out.replace(/相手のポケモンを\s*すべてたおした！/g, '\u0005');
+            out = out.replace(/手持ちのポケモンが\s*もういない！/g, '相手のポケモンを すべてたおした！');
+            out = out.replace(/\u0005/g, '手持ちのポケモンが もういない！');
+            out = out.replace(/勝負に\s*勝った！/g, '\u0006');
+            out = out.replace(/目の前が\s*まっくらになった\.\.\./g, '勝負に 勝った！');
+            out = out.replace(/\u0006/g, '目の前が まっくらになった...');
+            out = out.replace(/あいてとの\s*勝負に\s*勝った！/g, '勝負に 負けた！');
+            return out;
         }
 
         // Guest-side turn presentation: the host remains authoritative for mechanics,
@@ -15537,7 +15572,7 @@
             AppState.previewSelectedEnemy = [];
             if (Array.isArray(state.logs)) {
                 battleLogEntries.length = 0;
-                state.logs.slice(-500).forEach(entry => battleLogEntries.push(entry));
+                state.logs.slice(-500).forEach(entry => battleLogEntries.push({...entry, text:onlineFlipLogTextForGuest(entry?.text)}));
                 renderBattleLog(true);
             }
             DOM.screens.builder.classList.add('hidden');
@@ -16550,12 +16585,25 @@
             if (ONLINE_SESSION.role === 'guest') {
                 await firebase.set(firebase.ref(firebase.database, onlineRoomPath('selections/guest')), [...AppState.previewSelectedPlayer]);
                 onlineSetRoomStatus('選出を送信しました。ホストの開始を待っています。');
-                if (DOM.preview.confirm) DOM.preview.confirm.disabled = true;
+                onlineShowActionStatus('選出を送信しました。相手の選出と対戦開始を待っています……');
+                if (DOM.preview.confirm) {
+                    DOM.preview.confirm.disabled = true;
+                    DOM.preview.confirm.textContent = '選出送信済み・相手の選出待ち……';
+                }
                 return;
             }
-            if (DOM.preview.confirm) DOM.preview.confirm.disabled = true;
+            if (DOM.preview.confirm) {
+                DOM.preview.confirm.disabled = true;
+                DOM.preview.confirm.textContent = '選出送信済み・相手の選出待ち……';
+            }
             const guestSelection = await onlineSaveHostSelectionAndWaitGuest();
-            if (!guestSelection) { if (DOM.preview.confirm) DOM.preview.confirm.disabled = false; return; }
+            if (!guestSelection) {
+                if (DOM.preview.confirm) {
+                    DOM.preview.confirm.disabled = false;
+                    DOM.preview.confirm.textContent = 'この3体で対戦開始';
+                }
+                return;
+            }
             AppState.previewSelectedEnemy = guestSelection;
             AppState.battleSettings = deepClone((await firebase.get(firebase.ref(firebase.database, onlineRoomPath('settings')))).val() || AppState.battleSettings);
             // Publish phase='battle' BEFORE the battle screen becomes playable.
@@ -21014,6 +21062,15 @@
                 return false;
             }
             if (!['waiting','preview','battle'].includes(room.meta.phase)) {
+                onlineClearSessionHint();
+                return false;
+            }
+            // Never restore a finished battle: reloading on the result
+            // screen used to bring back the ended match with no way out.
+            const finishedTeam = team => Array.isArray(team) && team.length > 0
+                && team.every(p => Number(p?.currentHp) <= 0);
+            if (room.meta.phase === 'battle' && room.state
+                && (finishedTeam(room.state.team) || finishedTeam(room.state.enemyTeam))) {
                 onlineClearSessionHint();
                 return false;
             }
