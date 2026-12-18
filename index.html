@@ -874,6 +874,10 @@
         // ノーマルタイプの攻撃技だけをスキン系特性で変換し、変化技は変えない。
         function getDisplayMoveType(attacker, move) {
             if (!move) return 'normal';
+            if (String(move.nameEn || '').toLowerCase() === 'weather-ball'
+                && typeof getWeatherBallType === 'function') {
+                return getWeatherBallType() || 'normal';
+            }
             const ability = String(attacker?.ability || '').toLowerCase();
             const isStatusMove = move.damage_class === 'status' || Number(move.power || 0) <= 0;
             if (move.type !== 'normal' || isStatusMove) return move.type;
@@ -2940,7 +2944,7 @@
                     damage_class: data.damage_class.name,
                     target: data.target?.name || '',
                     priority: data.priority || 0,
-                    accuracy: data.accuracy || 100,
+                    accuracy: data.accuracy == null ? null : data.accuracy,
                     contact: !!data.meta?.category?.name ? !!data.flags?.find(f => f.name === 'contact') : !!data.flags?.find(f => f.name === 'contact'),
                     ailment: data.meta?.ailment?.name || 'none',
                     ailment_chance: data.meta?.ailment_chance || 0,
@@ -4621,6 +4625,9 @@
                 mult = (defender.types || []).filter(t => t !== 'ghost')
                     .reduce((m, t) => m * (typeEffectiveness[moveType]?.[t] ?? 1), 1);
             }
+            if (typeof specialTypeMultiplierFactor === 'function') {
+                mult *= specialTypeMultiplierFactor(move, defender);
+            }
             if (!bypass && defenderAbility === 'wonder-guard'
                 && !isAbilitySuppressed(defender, attacker) && mult > 0 && mult <= 1) return 0;
             return mult;
@@ -4722,14 +4729,20 @@
                     const btn = document.createElement('button');
                     btn.type = 'button';
                     const displayType = getDisplayMoveType(pActive, move);
-                    const isStatusMove = move.damage_class === 'status' || Number(move.power || 0) <= 0;
+                    const resolvedPower = (typeof getVariableMoveBasePower === 'function')
+                        ? getVariableMoveBasePower(pActive, eActive, move) : null;
+                    const isFixedDamage = typeof isFixedDamageMove === 'function' && isFixedDamageMove(move);
+                    const isStatusMove = move.damage_class === 'status'
+                        || (Number(move.power || 0) <= 0 && resolvedPower == null && !isFixedDamage);
                     const mult = isStatusMove ? 1 : getPureTypeEffectiveness(displayType, eActive, pActive, move);
                     const effectText = isStatusMove ? '' : getEffectivenessLabel(mult);
                     btn.className = `flex flex-col items-center justify-center type-${displayType} text-white font-bold rounded shadow border-2 border-white/50 hover:brightness-110 active:scale-95 transition-all p-1 disabled:opacity-50`;
                     const effectSpan = effectText ? `<span class="text-[0.6rem] bg-black/40 px-1 rounded">${effectText}</span>` : '';
-                    const movePowerLabel = move.nameEn === 'heavy-slam'
-                        ? `可変:${getHeavySlamBasePower(pActive, eActive)}${eActive._minimized ? '×2' : ''}（40～120）`
-                        : (move.power || '-');
+                    const movePowerLabel = isFixedDamage
+                        ? '固定'
+                        : resolvedPower != null
+                            ? `可変:${resolvedPower}${move.nameEn === 'heavy-slam' && eActive._minimized ? '×2' : ''}`
+                            : (move.power || '-');
                     btn.innerHTML = `<span class="text-sm">${move.name}</span><span class="text-[0.6rem] bg-black/30 px-1 rounded">${getTypeName(displayType)} / 威力:${movePowerLabel}</span>${effectSpan}`;
                     btn.onclick = () => handlePlayerAction({ type: 'move', moveIndex: idx });
                     DOM.battle.moves.appendChild(btn);
@@ -5822,7 +5835,7 @@
                 let score = damaging ? power * 0.50 : 7;
                 if (damaging && pseudo.types.includes(move.type)) score += 25;
                 if (damaging && move.damage_class === (physical ? 'physical' : 'special')) score += 7;
-                if (Number(move.accuracy) >= 100) score += 7;
+                if (move.accuracy === null || Number(move.accuracy) >= 100) score += 7;
                 else if (Number(move.accuracy) > 0 && Number(move.accuracy) < 85) score -= (85-Number(move.accuracy))*0.45;
                 if (Number(move.priority||0) > 0) score += Number(move.priority)*5;
                 const n = move.nameEn;
@@ -6205,7 +6218,21 @@
                     || (typeof hasActiveSureHitLock === 'function' && hasActiveSureHitLock(attacker,target));
                 return Math.max(0, Math.floor((Number(target.currentHp) || 0) * (guaranteed ? 1 : 0.3)));
             }
-            if (!(originalMove.power > 0)) return 0;
+            if (typeof isFixedDamageMove === 'function' && isFixedDamageMove(originalMove)
+                && !attacker.isDynamaxed) {
+                const fixed = getFixedDamageMoveAmount(attacker, target, originalMove);
+                if (!fixed || fixed.fail) return 0;
+                if (getTypeMultiplier(originalMove.type, target, attacker, originalMove) === 0) return 0;
+                let fixedDamage = Math.min(fixed.damage, Number(target.currentHp) || 0);
+                if (Number.isFinite(originalMove.accuracy) && originalMove.accuracy > 0) {
+                    fixedDamage *= Math.max(0.1, originalMove.accuracy / 100);
+                }
+                return Math.max(0, Math.floor(fixedDamage));
+            }
+            const resolvedOriginalPower = (typeof getVariableMoveBasePower === 'function')
+                ? getVariableMoveBasePower(attacker, target, originalMove) : null;
+            if (!(originalMove.power > 0) && resolvedOriginalPower == null
+                && !(typeof isFixedDamageMove === 'function' && isFixedDamageMove(originalMove))) return 0;
             let move = originalMove;
             // ダイマックス中または今ターン発動予定なら、威力の変わるダイマックス技として評価する。
             const dynamaxRule = (AppState.battleSettings?.gimmickRule || 'mega') === 'dynamax';
@@ -6216,12 +6243,20 @@
             if ((attacker.isDynamaxed || predictDynamax) && typeof getDynamaxMove === 'function') {
                 try {
                     const dynamaxView = attacker.isDynamaxed ? attacker : {...attacker, isDynamaxed:true};
-                    move = getDynamaxMove(dynamaxView, originalMove) || originalMove;
+                    const dynamaxSource = resolvedOriginalPower != null
+                        ? {...originalMove, power: resolvedOriginalPower}
+                        : (typeof isFixedDamageMove === 'function' && isFixedDamageMove(originalMove))
+                            ? {...originalMove, power: 75}
+                            : originalMove;
+                    move = getDynamaxMove(dynamaxView, dynamaxSource) || originalMove;
                 } catch (_) { move = originalMove; }
             }
             if (!(move.power > 0) || move.damage_class === 'status') return 0;
             const type = getDisplayMoveType(attacker, move);
-            const mult = getTypeMultiplier(type, target);
+            let mult = getTypeMultiplier(type, target);
+            if (typeof specialTypeMultiplierFactor === 'function') {
+                mult *= specialTypeMultiplierFactor(move, target);
+            }
             if (mult <= 0) return 0;
             const ability = target.ability;
             const ignoresGroundImmunity = target.item === 'iron-ball';
@@ -6241,7 +6276,10 @@
             if (ability === 'fluffy' && move.damage_class === 'physical' && move.contact) abilityMult *= 2;
             if (ability === 'fluffy' && type === 'fire') abilityMult *= 2;
             const atkKey = move.damage_class === 'special' ? 'special-attack' : 'attack';
-            const defKey = move.damage_class === 'special' ? 'special-defense' : 'defense';
+            const defKey = (move.damage_class === 'special'
+                && !(typeof DEFENSE_TARGETING_SPECIAL_MOVES !== 'undefined'
+                    && DEFENSE_TARGETING_SPECIAL_MOVES.has(String(move.nameEn || '').toLowerCase())))
+                ? 'special-defense' : 'defense';
             const atk = Math.max(1, move.damage_class === 'special'
                 ? getBattleStat(attacker, atkKey)
                 : getMoveAttackStatForDamage(attacker, target, move, false));
@@ -6255,7 +6293,9 @@
             if (attacker.item === 'muscle-band' && move.damage_class === 'physical') itemMult *= 1.1;
             if (attacker.item === 'wise-glasses' && move.damage_class === 'special') itemMult *= 1.1;
             if (attacker.ability === 'neuroforce' && mult > 1) itemMult *= 1.25;
-            const basePower = move.nameEn === 'heavy-slam' ? getHeavySlamBasePower(attacker, target) : Number(move.power) || 0;
+            const resolvedMovePower = (typeof getVariableMoveBasePower === 'function')
+                ? getVariableMoveBasePower(attacker, target, move) : null;
+            const basePower = resolvedMovePower != null ? resolvedMovePower : Number(move.power) || 0;
             const heavySlamMinimizeMultiplier = move.nameEn === 'heavy-slam' && target._minimized ? 2 : 1;
             const estimatedPower = basePower * heavySlamMinimizeMultiplier * (move.nameEn === 'knock-off'
                 && canKnockOffItemFromPokemon(target, attacker, target.item) ? 1.5 : 1);
@@ -7832,6 +7872,210 @@
             if (ratio >= 2) return 60;
             return 40;
         }
+
+        // ---------------------------------------------------------------
+        // Phase 1: never-miss / non-opponent-target accuracy handling and
+        // fixed / variable-power move resolution.
+        // PokeAPI reports accuracy:null for never-miss moves. Older saved
+        // teams stored those as accuracy:100, so the name list below also
+        // rescues legacy data. Protect and semi-invulnerable checks live
+        // in outer wrappers and still apply to these moves.
+        // ---------------------------------------------------------------
+        const NEVER_MISS_MOVE_NAMES = new Set([
+            'aerial-ace','aura-sphere','clear-smog','disarming-voice',
+            'flower-trick','magical-leaf','magnet-bomb','shadow-punch',
+            'shock-wave','smart-strike','swift','vital-throw','yawn',
+            'perish-song'
+        ]);
+        const NON_OPPONENT_MOVE_TARGETS = new Set([
+            'user','users-field','user-and-allies','all-allies','ally','allies',
+            'ally-side','opponents-field','entire-field','users-or-ally','user-or-ally'
+        ]);
+        // Fallback for legacy saved moves without target metadata.
+        const SELF_OR_FIELD_MOVE_NAMES = new Set([
+            'recover','roost','soft-boiled','slack-off','milk-drink','wish','shore-up',
+            'moonlight','synthesis','morning-sun','heal-order','life-dew','jungle-healing',
+            'rest','swords-dance','nasty-plot','calm-mind','bulk-up','dragon-dance',
+            'agility','rock-polish','iron-defense','amnesia','barrier','withdraw',
+            'substitute','protect','detect','endure','kings-shield','spiky-shield',
+            'baneful-bunker','silk-trap','obstruct','wide-guard','quick-guard','mat-block',
+            'tailwind','reflect','light-screen','aurora-veil','safeguard','mist',
+            'heal-bell','aromatherapy','stealth-rock','spikes','toxic-spikes','sticky-web',
+            'trick-room','gravity','rain-dance','sunny-day','sandstorm','snowscape',
+            'electric-terrain','grassy-terrain','psychic-terrain','misty-terrain',
+            'healing-wish','lunar-dance','ingrain','aqua-ring','belly-drum',
+            'focus-energy','double-team','minimize','stockpile','swallow','harden',
+            'defense-curl','cosmic-power','cotton-guard','work-up','howl','sharpen',
+            'hone-claws','tail-glow','quiver-dance','coil','shift-gear','autotomize',
+            'shell-smash','tidy-up','geomancy','growth','curse','refresh','meditate',
+            'acid-armor','conversion','conversion-2','camouflage','power-trick',
+            'guard-split','power-split','speed-swap','heart-swap','guard-swap','power-swap'
+        ]);
+        function isNeverMissMove(move) {
+            if (!move) return false;
+            if (move.accuracy === null) return true;
+            return NEVER_MISS_MOVE_NAMES.has(String(move.nameEn || '').toLowerCase());
+        }
+        function moveTargetsNonOpponent(move) {
+            if (!move) return false;
+            const target = String(move.target?.name || move.target || '').toLowerCase();
+            if (target) return NON_OPPONENT_MOVE_TARGETS.has(target);
+            return SELF_OR_FIELD_MOVE_NAMES.has(String(move.nameEn || '').toLowerCase());
+        }
+        function moveSkipsAccuracyCheck(move) {
+            return isNeverMissMove(move) || moveTargetsNonOpponent(move);
+        }
+
+        function getWeatherBallType() {
+            const w = (typeof getEffectiveWeatherForBattle === 'function')
+                ? getEffectiveWeatherForBattle() : null;
+            return ({ sun:'fire', 'primal-sun':'fire', rain:'water', 'primal-rain':'water',
+                sandstorm:'rock', snow:'ice' })[w] || null;
+        }
+        function positiveStageSum(pokemon) {
+            return Object.values(pokemon?.statStages || {})
+                .reduce((sum, v) => sum + Math.max(0, Number(v) || 0), 0);
+        }
+        // Returns the resolved base power for variable-power moves, or null
+        // when the move uses its stored power. Fixed-damage moves are handled
+        // separately by getFixedDamageMoveAmount.
+        function getVariableMoveBasePower(attacker, defender, move) {
+            if (!attacker || !defender || !move) return null;
+            const name = String(move.nameEn || '').toLowerCase();
+            const hpRatio = attacker.maxHp > 0 ? attacker.currentHp / attacker.maxHp : 0;
+            switch (name) {
+                case 'heavy-slam':
+                case 'heat-crash':
+                    return getHeavySlamBasePower(attacker, defender);
+                case 'low-kick':
+                case 'grass-knot': {
+                    const w = getBattleWeightKg(defender);
+                    if (w < 10) return 20;
+                    if (w < 25) return 40;
+                    if (w < 50) return 60;
+                    if (w < 100) return 80;
+                    if (w < 200) return 100;
+                    return 120;
+                }
+                case 'gyro-ball': {
+                    const userSpeed = Math.max(1, getBattleStat(attacker, 'speed'));
+                    const targetSpeed = Math.max(1, getBattleStat(defender, 'speed'));
+                    return Math.min(150, Math.floor(25 * targetSpeed / userSpeed) + 1);
+                }
+                case 'electro-ball': {
+                    const ratio = Math.max(1, getBattleStat(attacker, 'speed'))
+                        / Math.max(1, getBattleStat(defender, 'speed'));
+                    if (ratio >= 4) return 150;
+                    if (ratio >= 3) return 120;
+                    if (ratio >= 2) return 80;
+                    if (ratio >= 1) return 60;
+                    return 40;
+                }
+                case 'flail':
+                case 'reversal': {
+                    const pct = hpRatio * 100;
+                    if (pct > 68.75) return 20;
+                    if (pct > 35.42) return 40;
+                    if (pct > 20.83) return 80;
+                    if (pct > 10.42) return 100;
+                    if (pct > 4.17) return 150;
+                    return 200;
+                }
+                case 'eruption':
+                case 'water-spout':
+                case 'dragon-energy':
+                    return Math.max(1, Math.floor(150 * hpRatio));
+                case 'facade':
+                    return ['burn','poison','toxic','paralysis']
+                        .includes(attacker.status?.condition) ? 140 : 70;
+                case 'payback': {
+                    const defenderSide = (AppState.team || []).includes(defender) ? 'player' : 'enemy';
+                    const targetActed = AppState.battle?._turnIntents?.[defenderSide]?.acted === true;
+                    return targetActed ? 100 : 50;
+                }
+                case 'weather-ball':
+                    return getWeatherBallType() ? 100 : 50;
+                case 'stored-power':
+                case 'power-trip':
+                    return 20 + 20 * positiveStageSum(attacker);
+                case 'punishment':
+                    return Math.min(200, 60 + 20 * positiveStageSum(defender));
+                case 'acrobatics':
+                    return normalizeBattleItemId(attacker.item) === 'none' ? 110 : 55;
+                case 'hex':
+                    return defender.status?.condition ? 130 : 65;
+                case 'venoshock':
+                    return ['poison','toxic'].includes(defender.status?.condition) ? 130 : 65;
+                default:
+                    return null;
+            }
+        }
+
+        const FIXED_DAMAGE_MOVE_NAMES = new Set([
+            'seismic-toss','night-shade','dragon-rage','sonic-boom','super-fang',
+            'final-gambit','counter','mirror-coat','metal-burst'
+        ]);
+        function isFixedDamageMove(move) {
+            return FIXED_DAMAGE_MOVE_NAMES.has(String(move?.nameEn || '').toLowerCase());
+        }
+        // Returns { damage } or { fail:true } for fixed-damage moves, null otherwise.
+        function getFixedDamageMoveAmount(attacker, defender, move) {
+            if (!attacker || !defender || !move) return null;
+            const name = String(move.nameEn || '').toLowerCase();
+            if (!FIXED_DAMAGE_MOVE_NAMES.has(name)) return null;
+            const turn = Number(AppState.battle?.turn) || 0;
+            const receivedThisTurn = record => record
+                && Number(record.turn) === turn
+                && Number(record.damage) > 0
+                && !(AppState.team || []).includes(attacker) === (record.sourceSide === 'player');
+            switch (name) {
+                case 'seismic-toss':
+                case 'night-shade':
+                    return { damage: Math.max(1, Number(attacker.level) || 50) };
+                case 'dragon-rage':
+                    return { damage: 40 };
+                case 'sonic-boom':
+                    return { damage: 20 };
+                case 'super-fang':
+                    return { damage: Math.max(1, Math.floor((Number(defender.currentHp) || 0) / 2)) };
+                case 'final-gambit':
+                    return { damage: Math.max(1, Number(attacker.currentHp) || 0) };
+                case 'counter': {
+                    const rec = attacker._lastPhysicalDamageTaken;
+                    return receivedThisTurn(rec)
+                        ? { damage: Math.max(1, Math.floor(Number(rec.damage) * 2)) }
+                        : { fail: true };
+                }
+                case 'mirror-coat': {
+                    const rec = attacker._lastSpecialDamageTaken;
+                    return receivedThisTurn(rec)
+                        ? { damage: Math.max(1, Math.floor(Number(rec.damage) * 2)) }
+                        : { fail: true };
+                }
+                case 'metal-burst': {
+                    const rec = attacker._lastDamageTaken;
+                    return receivedThisTurn(rec)
+                        ? { damage: Math.max(1, Math.floor(Number(rec.damage) * 1.5)) }
+                        : { fail: true };
+                }
+                default:
+                    return null;
+            }
+        }
+        // Freeze-Dry is super effective against Water (chart says 0.5x, so x4);
+        // Flying Press combines Fighting and Flying effectiveness.
+        function specialTypeMultiplierFactor(move, defender) {
+            const name = String(move?.nameEn || '').toLowerCase();
+            if (name === 'freeze-dry') {
+                return (defender?.types || []).includes('water') ? 4 : 1;
+            }
+            if (name === 'flying-press') {
+                return (defender?.types || [])
+                    .reduce((m, t) => m * (typeEffectiveness.flying?.[t] ?? 1), 1);
+            }
+            return 1;
+        }
+        const DEFENSE_TARGETING_SPECIAL_MOVES = new Set(['psyshock','psystrike','secret-sword']);
         function getOhkoImmunityReason(moveName, attacker, defender) {
             const targetTypes = Array.isArray(defender?.types) ? defender.types : [];
             const targetAbility = normalizeBattleAbilityId(defender?.ability);
@@ -8090,7 +8334,7 @@
                         ? (noGuardGuaranteesHit ? 100 : 30)
                         : heavySlamAgainstMinimize
                             ? 100
-                            : getEffectiveAccuracy(attacker, defender, move.accuracy || 100, move.nameEn, move);
+                            : getEffectiveAccuracy(attacker, defender, move.accuracy == null ? null : move.accuracy, move.nameEn, move);
             if (accuracy < 100 && Math.random() * 100 >= accuracy) {
                 attacker._lastMoveResolution.missed = true;
                 logMsg(`${attacker.name} の ${move.name} は はずれた！`);
@@ -8099,61 +8343,87 @@
                 return;
             }
 
-            // Mirror Coat returns twice the HP damage from the most recent opposing
-            // special move that hit the user during this turn. It is fixed damage:
-            // ordinary SpA/SpD, STAB, weather and type multipliers do not scale it.
-            if (String(move.nameEn || '').toLowerCase() === 'mirror-coat') {
-                const currentTurn = Number(AppState.battle.turn) || 0;
-                const received = attacker._lastSpecialDamageTaken;
-                const receivedDamage = Number(received?.damage);
-                if (!received || Number(received.turn) !== currentTurn || !Number.isFinite(receivedDamage) || receivedDamage < 0) {
+            // Fixed-damage moves (Seismic Toss, Counter, Mirror Coat, ...)
+            // bypass the ordinary damage formula: STAB, weather and type
+            // multipliers do not scale them, but type immunity, Substitute,
+            // Focus Sash / Endure / Sturdy still apply. Counter / Mirror Coat /
+            // Metal Burst fail without matching damage taken this turn.
+            if (isFixedDamageMove(move)) {
+                const fixed = getFixedDamageMoveAmount(attacker, defender, move);
+                if (!fixed || fixed.fail) {
                     attacker._lastMoveResolution.hit = false;
                     logMsg('しかし うまく きまらなかった！');
                     await sleep(550);
                     return;
                 }
-                if (defender.currentHp <= 0 || getTypeMultiplier('psychic', defender) === 0) {
-                    attacker._lastMoveResolution.immune = getTypeMultiplier('psychic', defender) === 0;
+                const fixedImmune = getTypeMultiplier(move.type, defender, attacker, move) === 0;
+                if (defender.currentHp <= 0 || fixedImmune) {
+                    attacker._lastMoveResolution.immune = fixedImmune && defender.currentHp > 0;
                     logMsg(defender.currentHp <= 0 ? 'しかし うまく きまらなかった！' : `${defender.name} には こうかがない！`);
                     await sleep(550);
                     return;
                 }
                 attacker._lastMoveResolution.hit = true;
-                logMsg(`${attacker.name} の ${move.name}！`);
-                if (attDom.sprite) {
-                    attDom.sprite.classList.add(isPlayerAttacker ? 'anim-attack-player' : 'anim-attack-enemy');
-                    await sleep(250);
-                    attDom.sprite.classList.remove(isPlayerAttacker ? 'anim-attack-player' : 'anim-attack-enemy');
-                }
-                let mirrorDamage = Math.max(1, Math.floor(receivedDamage * 2));
-                const mirrorHitsSubstitute = defender.substituteHp > 0 && normalizeBattleAbilityId(attacker.ability) !== 'infiltrator';
-                if (mirrorHitsSubstitute) {
+                attacker._lifeOrbHitSerial = (Number(attacker._lifeOrbHitSerial) || 0) + 1;
+                let fixedDamage = Math.max(1, Math.floor(fixed.damage));
+                const fixedHitsSubstitute = defender.substituteHp > 0 && !moveBypassesSubstitute(attacker, move);
+                attacker._lastMoveResolution.substituteBlocked = !!fixedHitsSubstitute;
+                let fixedDealtToPokemon = 0;
+                if (fixedHitsSubstitute) {
                     const subBefore = defender.substituteHp;
-                    const subDamage = Math.min(mirrorDamage, subBefore);
-                    defender.substituteHp = Math.max(0, subBefore - mirrorDamage);
+                    const subDamage = Math.min(fixedDamage, subBefore);
+                    defender.substituteHp = Math.max(0, subBefore - fixedDamage);
                     if (defender.substituteHp <= 0) defender.substituteMaxHp = 0;
                     updateSubstituteVisual(defender, isPlayerAttacker ? 'enemy' : 'player');
-                    logMsg(`${defender.name} の みがわりに ${subDamage} ダメージ！`);
+                    logMsg(defender.substituteHp <= 0
+                        ? `${defender.name} の みがわりが 壊れた！`
+                        : `${defender.name} の みがわりに ${subDamage} ダメージ！`);
+                    await sleep(500);
                 } else {
                     const wasFullHp = defender.currentHp === defender.maxHp;
-                    if (!defender._endureActive && normalizeBattleItemId(defender.item) === 'focus-sash' && wasFullHp && mirrorDamage >= defender.currentHp) {
-                        mirrorDamage = Math.max(0, defender.currentHp - 1);
+                    if (!defender._endureActive && normalizeBattleItemId(defender.item) === 'focus-sash' && wasFullHp && fixedDamage >= defender.currentHp) {
+                        fixedDamage = Math.max(0, defender.currentHp - 1);
                         defender.item = 'none';
                         logMsg(`${defender.name} は きあいのタスキで もちこたえた！`);
-                    } else if (defender._endureActive && mirrorDamage >= defender.currentHp) {
-                        mirrorDamage = Math.max(0, defender.currentHp - 1);
+                    } else if (defender._endureActive && fixedDamage >= defender.currentHp) {
+                        fixedDamage = Math.max(0, defender.currentHp - 1);
                         logMsg(`${defender.name} は こらえて もちこたえた！`);
-                    } else if (wasFullHp && normalizeBattleAbilityId(defender.ability) === 'sturdy' && !isAbilitySuppressed(defender, attacker) && mirrorDamage >= defender.currentHp) {
-                        mirrorDamage = Math.max(0, defender.currentHp - 1);
+                    } else if (wasFullHp && normalizeBattleAbilityId(defender.ability) === 'sturdy' && !isAbilitySuppressed(defender, attacker) && fixedDamage >= defender.currentHp) {
+                        fixedDamage = Math.max(0, defender.currentHp - 1);
                         logMsg(`${defender.name} は がんじょうで もちこたえた！`);
                     }
-                    defender.currentHp = Math.max(0, defender.currentHp - mirrorDamage);
+                    fixedDealtToPokemon = Math.min(fixedDamage, Math.max(0, defender.currentHp));
+                    defender.currentHp = Math.max(0, defender.currentHp - fixedDealtToPokemon);
                     updateHpBar(defender, defDom);
                     if (defDom.sprite) defDom.sprite.classList.add('anim-damage');
-                    if (mirrorDamage > 0) playBattleSfx('hit');
-                    logMsg(`${defender.name} に ${mirrorDamage} ダメージ！`);
+                    if (fixedDealtToPokemon > 0) playBattleSfx('hit');
+                    logMsg(`${defender.name} に ${fixedDealtToPokemon} ダメージ！`);
                     await sleep(600);
                     if (defDom.sprite) defDom.sprite.classList.remove('anim-damage');
+                    if (fixedDealtToPokemon > 0) {
+                        const record = {
+                            turn: Number(AppState.battle.turn) || 0,
+                            damage: fixedDealtToPokemon,
+                            damageClass: move.damage_class,
+                            sourceSide: attackerSide,
+                            moveNameEn: String(move.nameEn || '')
+                        };
+                        defender._lastDamageTaken = record;
+                        if (move.damage_class === 'physical') defender._lastPhysicalDamageTaken = record;
+                        if (move.damage_class === 'special') defender._lastSpecialDamageTaken = record;
+                        if (defender.item === 'air-balloon') {
+                            defender.item = 'none';
+                            logMsg(`${defender.name} の ふうせんが われた！`);
+                            await sleep(400);
+                        }
+                        await tryActivateSitrusBerry(defender, defDom);
+                    }
+                }
+                if (String(move.nameEn || '').toLowerCase() === 'final-gambit') {
+                    attacker.currentHp = 0;
+                    updateHpBar(attacker, attDom);
+                    logMsg(`${attacker.name} は いのちがけで たおれた！`);
+                    await sleep(600);
                 }
                 await sleep(350);
                 return;
@@ -8217,7 +8487,10 @@
             let atkStat = move.damage_class === 'special'
                 ? getBattleStat(attacker, 'special-attack')
                 : getMoveAttackStatForDamage(attacker, defender, move, false);
-            let defStat = move.damage_class === 'special' ? getBattleStat(defender, 'special-defense') : getBattleStat(defender, 'defense');
+            const defenseStatKey = (move.damage_class === 'special'
+                && !DEFENSE_TARGETING_SPECIAL_MOVES.has(String(move.nameEn || '').toLowerCase()))
+                ? 'special-defense' : 'defense';
+            let defStat = getBattleStat(defender, defenseStatKey);
 
             // Pass attacker and move so Mold Breaker, Scrappy / Mind's Eye,
             // Fluffy and Ice Scales are reflected in the damage multiplier.
@@ -8261,7 +8534,7 @@
                 const wallMultFinal = AppState._wallMultiplier || 1;
                 if (AppState._criticalHit) {
                     atkStat = getMoveAttackStatForDamage(attacker, defender, move, true);
-                    defStat = getCritStat(defender, move.damage_class === 'special' ? 'special-defense' : 'defense', 'defender');
+                    defStat = getCritStat(defender, defenseStatKey, 'defender');
                 }
                 const heavySlamMinimizeMultiplier = move.nameEn === 'heavy-slam' && defender._minimized ? 2 : 1;
                 const effectiveBasePower = move.power * knockOffPowerMultiplier * heavySlamMinimizeMultiplier;
@@ -8315,13 +8588,17 @@
                     logMsg(`${defender.name} の じゃくてんほけんが はつどうした！`);
                     await sleep(550);
                 }
-                if (!substituteBlocksDamage && move.damage_class === 'special' && damageToPokemon > 0) {
-                    defender._lastSpecialDamageTaken = {
+                if (!substituteBlocksDamage && damageToPokemon > 0) {
+                    const damageRecord = {
                         turn: Number(AppState.battle.turn) || 0,
                         damage: Number(damageToPokemon) || 0,
+                        damageClass: move.damage_class,
                         sourceSide: attackerSide,
                         moveNameEn: String(move.nameEn || '')
                     };
+                    defender._lastDamageTaken = damageRecord;
+                    if (move.damage_class === 'physical') defender._lastPhysicalDamageTaken = damageRecord;
+                    if (move.damage_class === 'special') defender._lastSpecialDamageTaken = damageRecord;
                 }
                 const moveMakesContact = doesMoveMakeContactForBattle(move, attacker);
                 attacker._lastMoveContact = moveMakesContact;
@@ -10094,6 +10371,9 @@
             if (moveType === 'explosion' && a === 'damp') return 0;
         }
         let mult = _getTypeMultiplierAbility(moveType, defender);
+        if (move && typeof specialTypeMultiplierFactor === 'function') {
+            mult *= specialTypeMultiplierFactor(move, defender);
+        }
         // Strong weather conditions.
         const w = AppState.battle.weather?.type;
         if (w === 'primal-sun' && moveType === 'water') mult = 0;
@@ -10295,10 +10575,17 @@
     getEffectiveAccuracy = function(attacker,defender,baseAccuracy,attackerMoveName='',attackerMove=null){
         const a=normAbility(attacker?.ability), d=normAbility(defender?.ability);
         if (a==='no-guard' || d==='no-guard') return 100;
-        let result = _getEffectiveAccuracyAbility(attacker,defender,baseAccuracy,attackerMoveName,attackerMove);
         const move = attackerMove
             || (attacker?.moves || []).find(m => m?.nameEn === attackerMoveName)
             || null;
+        // Never-miss moves (accuracy:null, plus the legacy name list) and
+        // self / ally / field-target moves skip the accuracy check entirely:
+        // evasion stages, Hustle and Miracle Skin do not apply. The charge
+        // wrapper above this layer has already rejected semi-invulnerable
+        // targets, and Protect is handled by outer executeMove wrappers.
+        if (move && typeof moveSkipsAccuracyCheck === 'function' && moveSkipsAccuracyCheck(move)) return 100;
+        if (baseAccuracy == null) return 100;
+        let result = _getEffectiveAccuracyAbility(attacker,defender,baseAccuracy,attackerMoveName,attackerMove);
         // Hustle lowers accuracy of physical moves only.
         if (a==='hustle' && move?.damage_class === 'physical') result *= 0.8;
         // Miracle Skin caps the accuracy of status moves used against its
@@ -10405,6 +10692,10 @@
         // Move type transformation on this use.
         const cloned = {...move};
         cloned.type = abilityMoveType(attacker, move);
+        if (String(move.nameEn || '').toLowerCase() === 'weather-ball'
+            && typeof getWeatherBallType === 'function' && getWeatherBallType()) {
+            cloned.type = getWeatherBallType();
+        }
         cloned._originalType = move.type;
         cloned.hasSecondary = (move.flinch_chance||0) > 0 || (move.ailment_chance||0) > 0 || (move.stat_changes||[]).length > 0;
         cloned.isSound = !!move.isSound || ['boomburst','hyper-voice','overdrive','snarl','bug-buzz','parting-shot','roar','whistle','sing'].includes(move.nameEn);
@@ -10426,7 +10717,15 @@
 
         const originalPower = cloned.power;
         if (FIXED_LEVEL_OHKO_MOVES.has(cloned.nameEn)) cloned.power = 1; // lets Disguise / Ice Face and damage wrappers recognize the hit
-        if (cloned.nameEn === 'heavy-slam') cloned.power = getHeavySlamBasePower(attacker, defender);
+        if (typeof isFixedDamageMove === 'function' && isFixedDamageMove(cloned)) {
+            // Fixed damage is resolved in the core executor; power 1 only marks
+            // the move as damaging for Disguise / Ice Face / Protect layers.
+            cloned.power = 1;
+            cloned._fixedDamageMove = true;
+        } else if (typeof getVariableMoveBasePower === 'function') {
+            const variablePower = getVariableMoveBasePower(attacker, defender, cloned);
+            if (variablePower != null) cloned.power = variablePower;
+        }
         // Weight is measured in kg; Heavy Metal / Light Metal / Float Stone and
         // Autotomize are applied before ability-based power modifiers.
         let powerMul = abilityMovePowerMultiplier(attacker, defender, cloned, cloned.type);
@@ -10434,13 +10733,14 @@
         if (attacker._charged && cloned.type === 'electric') { powerMul *= 2; attacker._charged=false; }
         if (attacker.ability === 'long-reach') cloned.contact = false;
         if (attacker.ability === 'wind-power' && cloned.type === 'electric' && attacker._charged) powerMul *= 2;
-        if (attacker.ability === 'aerilate' && cloned._originalType === 'normal') powerMul *= 1.2;
-        if (attacker.ability === 'pixilate' && cloned._originalType === 'normal') powerMul *= 1.2;
-        if (attacker.ability === 'refrigerate' && cloned._originalType === 'normal') powerMul *= 1.2;
-        if (attacker.ability === 'galvanize' && cloned._originalType === 'normal') powerMul *= 1.2;
-        if (attacker.ability === 'dragon-skin' && cloned._originalType === 'normal') powerMul *= 1.2;
+        if (attacker.ability === 'aerilate' && cloned._originalType === 'normal' && cloned.nameEn !== 'weather-ball') powerMul *= 1.2;
+        if (attacker.ability === 'pixilate' && cloned._originalType === 'normal' && cloned.nameEn !== 'weather-ball') powerMul *= 1.2;
+        if (attacker.ability === 'refrigerate' && cloned._originalType === 'normal' && cloned.nameEn !== 'weather-ball') powerMul *= 1.2;
+        if (attacker.ability === 'galvanize' && cloned._originalType === 'normal' && cloned.nameEn !== 'weather-ball') powerMul *= 1.2;
+        if (attacker.ability === 'dragon-skin' && cloned._originalType === 'normal' && cloned.nameEn !== 'weather-ball') powerMul *= 1.2;
         if (attacker.ability === 'normal-skin') powerMul *= 1.2;
         cloned.power = Math.max(0, Math.floor(cloned.power * powerMul));
+        if (cloned._fixedDamageMove) cloned.power = Math.max(1, cloned.power);
         const isSurgingStrikes = cloned.nameEn === 'surging-strikes' && !cloned._isDynamaxMove;
         const metadataMinHits = Number(cloned.min_hits);
         const metadataMaxHits = Number(cloned.max_hits);
@@ -10570,7 +10870,7 @@
         }
 
         // Parental Bond: only for ordinary single-hit attacking moves.
-        if (attacker.ability==='parental-bond' && cloned.power>0 && !cloned.isMultiHit && !FIXED_LEVEL_OHKO_MOVES.has(cloned.nameEn) && defender.currentHp>0 && !defender._protected && cloned.nameEn!=='struggle') {
+        if (attacker.ability==='parental-bond' && cloned.power>0 && !cloned.isMultiHit && !cloned._fixedDamageMove && !FIXED_LEVEL_OHKO_MOVES.has(cloned.nameEn) && defender.currentHp>0 && !defender._protected && cloned.nameEn!=='struggle') {
             const cloned2 = {...cloned, power:Math.max(1,Math.floor(cloned.power*0.25)), _parentalBondSecondHit:true};
             attacker.moves[moveIdx]=cloned2;
             attacker._parentalBondSecondHit=true;
@@ -11483,14 +11783,19 @@
             let transformed = original;
             let blockedOhko = false;
             if (attacker.isDynamaxed) {
-                const maxMoveSource = original.nameEn === 'heavy-slam'
-                    ? {...original, power:getHeavySlamBasePower(attacker, defender)}
-                    : original;
+                const resolvedMaxPower = (typeof getVariableMoveBasePower === 'function')
+                    ? getVariableMoveBasePower(attacker, defender, original) : null;
+                const maxMoveSource = resolvedMaxPower != null
+                    ? {...original, power: resolvedMaxPower}
+                    : (typeof isFixedDamageMove === 'function' && isFixedDamageMove(original))
+                        ? {...original, power: 75}
+                        : original;
                 transformed = getDynamaxMove(attacker, maxMoveSource);
             } else if (defender.isDynamaxed && DYNAMAX_OHKO_MOVES.has(original.nameEn)) {
                 blockedOhko = true;
                 transformed = {...original, nameEn:'dynamax-blocked-ohko', power:0, damage_class:'status', accuracy:100, contact:false, recoilFraction:0, maxHpSelfDamageFraction:0, _dynamaxBlockedOhko:true};
-            } else if (defender.isDynamaxed && original.nameEn === 'heavy-slam') {
+            } else if (defender.isDynamaxed
+                && ['heavy-slam','heat-crash','low-kick','grass-knot'].includes(original.nameEn)) {
                 transformed = {...original, nameEn:'dynamax-blocked-heavy-slam', power:0, damage_class:'status', accuracy:100, contact:false, _dynamaxBlockedHeavySlam:true};
             }
             if (transformed === original) return _executeMoveDynamaxBase(attackerSide, moveIdx);
@@ -11512,7 +11817,7 @@
                 logMsg(`しかし ダイマックス中の ${defender.name} には 一撃必殺技が 効かない！`);
                 await sleep(550);
             } else if (transformed._dynamaxBlockedHeavySlam) {
-                logMsg(`しかし ダイマックス中の ${defender.name} には ヘビーボンバーが 効かない！`);
+                logMsg(`しかし ダイマックス中の ${defender.name} には ${original.name} が 効かない！`);
                 await sleep(550);
             } else if (attacker.isDynamaxed && transformed._isDynamaxMove) {
                 attacker._dynamaxMoveEffectToken = (Number(attacker._dynamaxMoveEffectToken) || 0) + 1;
