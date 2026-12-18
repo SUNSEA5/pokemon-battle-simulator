@@ -8435,7 +8435,7 @@
             // Speed Swap exchanges the two Pokemon's underlying Speed stats;
             // stat stages and external modifiers remain attached to each Pokemon.
             if (move.nameEn === 'speed-swap') {
-                if (defender.substituteHp > 0 || (normAbility(defender.ability) === 'good-as-gold' && !isAbilitySuppressed(defender, attacker))) {
+                if (defender.substituteHp > 0 || (normalizeBattleAbilityId(defender.ability) === 'good-as-gold' && !isAbilitySuppressed(defender, attacker))) {
                     attacker._lastMoveResolution.hit = false;
                     logMsg('しかし うまく きまらなかった！');
                     await sleep(550);
