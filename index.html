@@ -4099,6 +4099,19 @@
                 p.currentHp = p.maxHp;
                 initBattlePokemonState(p);
                 p.statStages = {hp:0,attack:0,defense:0,'special-attack':0,'special-defense':0,speed:0};
+                // Volatile move restrictions must not leak into the next battle.
+                p.tauntTurns = 0;
+                p.encoreTurns = 0;
+                p.encoreMove = null;
+                p.disableTurns = 0;
+                p.disableMove = null;
+                p.infatuated = false;
+                p._infatuated = false;
+                p._cursedBodyMove = null;
+                p._batonPassState = null;
+                p._batonPassLeechSeed = false;
+                p._lastBerry = null;
+                p._consumedBerry = null;
                 p.megaEvolved = false;
                 p.isDynamaxed = false;
                 p.dynamaxTurns = 0;
@@ -4436,6 +4449,9 @@
             AppState.battle._faintOrderTurn = 0;
             AppState.battle._battleEnded = false;
             AppState.battle._dynamaxTickedTurn = -1;
+            AppState.battle._endOfTurnProcessedTurn = -1;
+            delete AppState.battle._deferredEntryFaintSides;
+            delete AppState.battle._pendingTurnContinuation;
             AppState.battle.lastEnemySwitchOutIdx = -1;
             AppState.battle.lastEnemySwitchOutTurn = -99;
             AppState.battle.lastEnemySwitchTurn = -99;
@@ -7228,91 +7244,82 @@
                 AppState.battle._faintOrderTurn = Number(AppState.battle.turn) || 0;
                 updateBattleFieldStatus();
 
-                AppState.battle._onlineCurrentActionSide = 'player';
-                if (doPlayerMega && playerAction.type === 'move' && !AppState.battle.playerMegaUsed) await executeMegaEvolution('player');
-                if (doPlayerDynamax && playerAction.type === 'move' && !AppState.battle.playerDynamaxUsed) {
-                    await executeDynamax('player');
-                    if (DOM.battle.btnDynamax) DOM.battle.btnDynamax.dataset.active = 'false';
-                }
-                if (doPlayerTera && playerAction.type === 'move' && !AppState.battle.playerTeraUsed) await executeTerastallization('player');
-                if (doPlayerUltraBurst && playerAction.type === 'move' && playerAction.moveIndex >= 0 && !AppState.battle.playerUltraBurstUsed) {
-                    await executeUltraBurst('player');
-                    if (DOM.battle.btnUltraBurst) DOM.battle.btnUltraBurst.dataset.active = 'false';
-                }
-                delete AppState.battle._onlineCurrentActionSide;
-                if (remoteTurnData) {
-                    AppState.battle._onlineCurrentActionSide = 'enemy';
-                    const remoteGimmicks = remoteTurnData.gimmicks || {};
-                    if (enemyAction.type === 'move' && enemyAction.moveIndex >= 0) {
-                        if (remoteGimmicks.ultraBurst && canUltraBurst(eActive) && !AppState.battle.enemyUltraBurstUsed) await executeUltraBurst('enemy');
-                        if (gimmickRule === 'tera' && remoteGimmicks.tera && !AppState.battle.enemyTeraUsed) await executeTerastallization('enemy');
-                        if (gimmickRule === 'dynamax' && remoteGimmicks.dynamax && !AppState.battle.enemyDynamaxUsed) await executeDynamax('enemy');
-                        if (gimmickRule === 'mega' && remoteGimmicks.mega && !AppState.battle.enemyMegaUsed && canUseMegaEvolution(eActive)) await executeMegaEvolution('enemy');
-                    }
-                } else {
-                    if (enemyAction.type === 'move' && enemyAction.moveIndex >= 0 && canUltraBurst(eActive) && !AppState.battle.enemyUltraBurstUsed) {
-                        await executeUltraBurst('enemy');
-                    }
-                    // Do not pass the player's selected move: both sides choose
-                    // simultaneously, so the enemy must not peek at it to decide
-                    // a defensive Terastallization.
-                    if (gimmickRule === 'tera' && !AppState.battle.enemyTeraUsed && enemyAction.type === 'move' && shouldEnemyTerastallize(eActive, selectedEnemyMove, activePlayer, null)) {
-                        await executeTerastallization('enemy');
-                    }
-                    if (gimmickRule === 'dynamax' && !AppState.battle.enemyDynamaxUsed && enemyAction.type === 'move' && shouldEnemyDynamax(eActive, activePlayer)) {
-                        await executeDynamax('enemy');
-                    }
-                    if (gimmickRule === 'mega' && isKurokoDifficulty() && !AppState.battle.enemyMegaUsed) {
-                        const bossActive = AppState.enemyTeam[AppState.battle.enemyActiveIdx];
-                        const enemyCanMega = canUseMegaEvolution(bossActive);
-                        if (enemyCanMega && enemyAction.type === 'move') {
-                            const currentPressure = kurokoBestMoveScore(bossActive, activePlayer);
+                // Capture gimmick decisions now (before switches, so the AI /
+                // remote side cannot react to a switch-in), but activate them
+                // after the switch phase via _pendingGimmickPlan. Activation
+                // and move ordering happen in
+                // activatePendingGimmicksAndSortMoves just before the first
+                // move action, including after an entry-hazard replacement
+                // pause. Kuroko's information access is unchanged.
+                const enemyGimmicks = { mega:false, dynamax:false, tera:false, ultraBurst:false };
+                if (enemyAction.type === 'move' && enemyAction.moveIndex >= 0) {
+                    if (remoteTurnData) {
+                        const remoteGimmicks = remoteTurnData.gimmicks || {};
+                        enemyGimmicks.ultraBurst = !!remoteGimmicks.ultraBurst;
+                        enemyGimmicks.tera = gimmickRule === 'tera' && !!remoteGimmicks.tera;
+                        enemyGimmicks.dynamax = gimmickRule === 'dynamax' && !!remoteGimmicks.dynamax;
+                        enemyGimmicks.mega = gimmickRule === 'mega' && !!remoteGimmicks.mega;
+                    } else {
+                        enemyGimmicks.ultraBurst = canUltraBurst(eActive) && !AppState.battle.enemyUltraBurstUsed;
+                        // Do not pass the player's selected move: both sides choose
+                        // simultaneously, so the enemy must not peek at it to decide
+                        // a defensive Terastallization.
+                        enemyGimmicks.tera = gimmickRule === 'tera' && !AppState.battle.enemyTeraUsed
+                            && shouldEnemyTerastallize(eActive, selectedEnemyMove, activePlayer, null);
+                        enemyGimmicks.dynamax = gimmickRule === 'dynamax' && !AppState.battle.enemyDynamaxUsed
+                            && shouldEnemyDynamax(eActive, activePlayer);
+                        if (gimmickRule === 'mega' && isKurokoDifficulty() && !AppState.battle.enemyMegaUsed
+                            && canUseMegaEvolution(eActive)) {
+                            const currentPressure = kurokoBestMoveScore(eActive, activePlayer);
                             const megaPressure = currentPressure * 1.18;
-                            if (megaPressure > 82 || (bossActive.currentHp < bossActive.maxHp*0.7 && Math.random()<0.35)) {
-                                await executeMegaEvolution('enemy');
-                            }
+                            enemyGimmicks.mega = megaPressure > 82
+                                || (eActive.currentHp < eActive.maxHp * 0.7 && Math.random() < 0.35);
                         }
                     }
                 }
-                delete AppState.battle._onlineCurrentActionSide;
+                AppState.battle._pendingGimmickPlan = {
+                    turn: Number(AppState.battle.turn) || 0,
+                    gimmickRule,
+                    player: {
+                        mega: !!(doPlayerMega && playerAction.type === 'move'),
+                        dynamax: !!(doPlayerDynamax && playerAction.type === 'move'),
+                        tera: !!(doPlayerTera && playerAction.type === 'move'),
+                        ultraBurst: !!(doPlayerUltraBurst && playerAction.type === 'move' && playerAction.moveIndex >= 0),
+                        activeIdx: AppState.battle.playerActiveIdx
+                    },
+                    enemy: { ...enemyGimmicks, activeIdx: AppState.battle.enemyActiveIdx }
+                };
 
-                // Resolve order after gimmicks have activated. A status move selected
-                // on a Dynamax turn becomes Max Guard (+4), including on the first
-                // Dynamax turn; compare the transformed move rather than its base move.
-                const playerMoveForOrder = selectedPlayerMove && activePlayer.isDynamaxed
-                    ? getDynamaxMove(activePlayer, selectedPlayerMove) : selectedPlayerMove;
-                const enemyMoveForOrder = selectedEnemyMove && eActive.isDynamaxed
-                    ? getDynamaxMove(eActive, selectedEnemyMove) : selectedEnemyMove;
-                // Queue both selected actions without changing their meaning:
-                //  - double switch: both switches resolve, with no attacks that turn;
-                //  - one switch + one move: the switch resolves first, then the selected move;
-                //  - double move: move priority/speed decides their order below.
-                // Re-fetch active Pokemon during execution so moves target the post-switch field.
+                // Move order is resolved after switches and gimmick
+                // activation (Mega Speed / Max Guard priority), just before
+                // the first move action runs. Queue moves unsorted here:
+                //  - double switch: both switches resolve, with no attacks;
+                //  - one switch + one move: switch first, then gimmicks,
+                //    then the selected move against the switch-in;
+                //  - double move: gimmicks, then priority/speed order.
                 const switchActions = [];
                 const moveActions = [];
                 if (playerAction?.type === 'switch') switchActions.push({actor:'player', action:playerAction});
                 if (enemyAction?.type === 'switch') switchActions.push({actor:'enemy', action:enemyAction});
+                // When both sides switch, resolve in the incoming Pokemon's
+                // Speed order (faster first) so entry abilities such as
+                // weather setters end with the slower side's effect, matching
+                // the main series. Previously this was always player -> enemy.
+                if (switchActions.length > 1) {
+                    const incomingSpeed = entry => {
+                        const team = entry.actor === 'player' ? AppState.team : AppState.enemyTeam;
+                        const incoming = team?.[entry.action.index];
+                        return incoming ? getOrderSpeed(incoming) : 0;
+                    };
+                    switchActions.sort((a, b) => {
+                        const diff = incomingSpeed(b) - incomingSpeed(a);
+                        return diff !== 0 ? diff : (Math.random() < 0.5 ? -1 : 1);
+                    });
+                }
                 const playerHasMove = playerAction.type === 'move' && Number.isInteger(Number(playerAction.moveIndex)) && Number(playerAction.moveIndex) >= 0;
                 const enemyHasMove = enemyAction.type === 'move' && Number.isInteger(Number(enemyAction.moveIndex)) && Number(enemyAction.moveIndex) >= 0;
-                if (playerHasMove && enemyHasMove) {
-                    const moveOrder = compareActionOrder(
-                        activePlayer, playerMoveForOrder,
-                        eActive, enemyMoveForOrder,
-                        false, false
-                    );
-                    if (moveOrder <= 0) {
-                        moveActions.push({actor:'player', action:playerAction});
-                        moveActions.push({actor:'enemy', action:enemyAction});
-                    } else {
-                        moveActions.push({actor:'enemy', action:enemyAction});
-                        moveActions.push({actor:'player', action:playerAction});
-                    }
-                } else {
-                    // Preserve the remaining side's one move even when the other
-                    // side's action is a hard switch.
-                    if (playerHasMove) moveActions.push({actor:'player', action:playerAction});
-                    if (enemyHasMove) moveActions.push({actor:'enemy', action:enemyAction});
-                }
+                if (playerHasMove) moveActions.push({actor:'player', action:playerAction});
+                if (enemyHasMove) moveActions.push({actor:'enemy', action:enemyAction});
                 const actions = [...switchActions, ...moveActions];
 
                 // Resolve any faint that was already present before the first action.
@@ -7320,9 +7327,12 @@
                 // other scheduled action has had its chance to resolve. This is important
                 // for self-targeting moves such as Recover: if the faster opponent faints
                 // from its own recoil, the still-living Pokemon must still complete Recover.
-                if (await checkBattleEnd()) { tickDynamaxTurnCounters(); battleStillRunning = false; return; }
+                if (await checkBattleEnd()) { delete AppState.battle._pendingGimmickPlan; tickDynamaxTurnCounters(); battleStillRunning = false; return; }
 
                 for (let actionCursor = 0; actionCursor < actions.length; actionCursor++) {
+                    if (actions[actionCursor]?.action?.type === 'move' && AppState.battle._pendingGimmickPlan) {
+                        await activatePendingGimmicksAndSortMoves(actions, actionCursor);
+                    }
                     const turn = actions[actionCursor];
                     AppState.battle._onlineCurrentActionSide = turn.actor;
                     // Mark the actor as having begun its action before resolving it. If it
@@ -7412,28 +7422,13 @@
                 }
                 delete AppState.battle._onlineCurrentActionSide;
 
-                if (await resolveDeferredEntryFaints()) { battleStillRunning = false; return; }
-                if (AppState.battle._entryFaintBattleEnded) {
-                    delete AppState.battle._entryFaintBattleEnded;
-                    battleStillRunning = false;
-                    return;
-                }
-
-                // Now process any recoil/contact/ability KOs that occurred during either
-                // action. Deferring this check prevents a KO from cancelling the opponent's
-                // already-selected self-targeting action.
-                if (await checkBattleEnd()) { tickDynamaxTurnCounters(); battleStillRunning = false; return; }
-                if (AppState.battle.forcedSwitch) { battleStillRunning = false; return; }
-                try {
-                    await processEndOfTurn();
-                } finally {
-                    // processEndOfTurn includes many optional effect wrappers. The tick
-                    // is idempotent per battle turn, so this safety call cannot double-count.
-                    tickDynamaxTurnCounters();
-                }
-                try { await resolvePendingEjectPackSwitches({reason:'end-turn'}); }
-                catch (ejectError) { reportBattleActionError('player', activePokemonForSide('player'), 'だっしゅつパック', ejectError, 'ターン終了時の持ち物処理'); }
-                if (await checkBattleEnd()) { battleStillRunning = false; return; }
+                // End-of-turn residuals run before faint replacement / result
+                // handling, even when a move KO'd a Pokemon this turn (the
+                // survivor still takes burn/poison/weather damage, field
+                // durations still tick). finishTurnAfterActions skips the
+                // residual phase only when the battle itself is already decided
+                // (a side has no living Pokemon left).
+                if (await finishTurnAfterActions()) { battleStillRunning = false; return; }
             } catch (error) {
                 console.error('Battle turn failed:', error);
                 if (typeof onlineDiag === 'function' && ONLINE_SESSION) onlineDiag('battle:ERROR', error?.code ? `${error.code}: ${error.message}` : error.message);
@@ -7608,6 +7603,16 @@
             // Encore is a volatile condition and ends when its holder switches out.
             oldPokemon.encoreTurns = 0;
             oldPokemon.encoreMove = null;
+            // Taunt / Disable / infatuation / Cursed Body's disable are also
+            // volatile and end on switch-out (Baton Pass does not pass them).
+            // Previously they survived in the back and resumed on re-entry,
+            // and their turn counters never ticked while benched.
+            oldPokemon.tauntTurns = 0;
+            oldPokemon.disableTurns = 0;
+            oldPokemon.disableMove = null;
+            oldPokemon.infatuated = false;
+            oldPokemon._infatuated = false;
+            oldPokemon._cursedBodyMove = null;
             if(oldPokemon.status?.condition === 'toxic') oldPokemon.status.toxicCounter = 1;
             oldPokemon.statStages = {hp:0,attack:0,defense:0,'special-attack':0,'special-defense':0,speed:0};
             oldPokemon.flashFireActive = false;
@@ -9251,8 +9256,19 @@
             AppState.battle.terrain = null;
             resetV3BattleFieldState();
             await _startBattleFromPreviewBase();
-            await activateEntryBattleAbility('player');
-            await activateEntryBattleAbility('enemy');
+            // Opening entry abilities resolve in Speed order (faster first), so
+            // the slower side's weather/terrain ability wins, as in the main
+            // series. Previously this was always player -> enemy.
+            const openingPlayer = AppState.team?.[AppState.battle.playerActiveIdx];
+            const openingEnemy = AppState.enemyTeam?.[AppState.battle.enemyActiveIdx];
+            const openingPlayerSpeed = openingPlayer ? getOrderSpeed(openingPlayer) : 0;
+            const openingEnemySpeed = openingEnemy ? getOrderSpeed(openingEnemy) : 0;
+            const openingOrder = openingPlayerSpeed === openingEnemySpeed
+                ? (Math.random() < 0.5 ? ['player', 'enemy'] : ['enemy', 'player'])
+                : (openingPlayerSpeed > openingEnemySpeed ? ['player', 'enemy'] : ['enemy', 'player']);
+            for (const openingSide of openingOrder) {
+                await activateEntryBattleAbility(openingSide);
+            }
             await resolvePendingEjectPackSwitches({reason:'initial-entry'});
             renderBattleUI();
         };
@@ -9301,29 +9317,40 @@
             ];
             for (const {p,dom} of activeList) {
                 if (!p || p.currentHp <= 0) continue;
-                const w = AppState.battle.weather?.type;
-                if (w === 'sandstorm' && !['rock','ground','steel'].some(t => p.types?.includes(t)) && p.ability !== 'sand-force' && p.ability !== 'magic-guard') {
+                // Weather-ability residuals live only in this layer, which runs
+                // before the weather counter decrements below, so they still
+                // apply on the weather's final turn. The later ability layer
+                // used to repeat Dry Skin / Rain Dish / Solar Power / Ice Body,
+                // applying each twice per turn.
+                const rawWeather = typeof getEffectiveWeatherForBattle === 'function'
+                    ? getEffectiveWeatherForBattle() : AppState.battle.weather?.type;
+                const w = rawWeather === 'primal-rain' ? 'rain'
+                    : rawWeather === 'primal-sun' ? 'sun' : rawWeather;
+                const weatherAbility = normalizeBattleAbilityId(p.ability);
+                const weatherAbilityActive = !isDisabledByNeutralizingGas(p);
+                if (w === 'sandstorm' && !['rock','ground','steel'].some(t => p.types?.includes(t))
+                    && !(weatherAbilityActive && ['sand-force','sand-veil','sand-rush','magic-guard','overcoat'].includes(weatherAbility))
+                    && normalizeBattleItemId(p.item) !== 'safety-goggles') {
                     const dmg = Math.max(1, Math.floor(p.maxHp/16));
                     p.currentHp = Math.max(0, p.currentHp-dmg);
                     updateHpBar(p,dom); logMsg(`${p.name} は すなあらしの ダメージを うけた！`); await sleep(350);
                 }
-                if (w === 'rain' && p.ability === 'dry-skin') {
-                    const heal = Math.max(1,Math.floor(p.maxHp/8)); p.currentHp = Math.min(p.maxHp,p.currentHp+heal); updateHpBar(p,dom);
-                }
-                if (w === 'rain' && p.ability === 'rain-dish') {
-                    const heal = Math.max(1,Math.floor(p.maxHp/16)); p.currentHp = Math.min(p.maxHp,p.currentHp+heal); updateHpBar(p,dom);
-                }
-                if (w === 'rain' && p.ability === 'dry-skin') {
-                    // handled above; kept explicit for readability.
-                }
-                if (w === 'sun' && p.ability === 'solar-power') {
-                    const dmg = Math.max(1,Math.floor(p.maxHp/8)); p.currentHp = Math.max(0,p.currentHp-dmg); updateHpBar(p,dom);
-                }
-                if (w === 'sun' && p.ability === 'dry-skin') {
-                    const dmg = Math.max(1,Math.floor(p.maxHp/8)); p.currentHp = Math.max(0,p.currentHp-dmg); updateHpBar(p,dom);
-                }
-                if (w === 'snow' && p.ability === 'ice-body') {
-                    const heal = Math.max(1,Math.floor(p.maxHp/16)); p.currentHp = Math.min(p.maxHp,p.currentHp+heal); updateHpBar(p,dom);
+                if (weatherAbilityActive && p.currentHp > 0) {
+                    if (w === 'rain' && weatherAbility === 'dry-skin') {
+                        const heal = Math.max(1,Math.floor(p.maxHp/8)); p.currentHp = Math.min(p.maxHp,p.currentHp+heal); updateHpBar(p,dom);
+                    }
+                    if (w === 'rain' && weatherAbility === 'rain-dish') {
+                        const heal = Math.max(1,Math.floor(p.maxHp/16)); p.currentHp = Math.min(p.maxHp,p.currentHp+heal); updateHpBar(p,dom);
+                    }
+                    if (w === 'sun' && weatherAbility === 'solar-power') {
+                        const dmg = Math.max(1,Math.floor(p.maxHp/8)); p.currentHp = Math.max(0,p.currentHp-dmg); updateHpBar(p,dom);
+                    }
+                    if (w === 'sun' && weatherAbility === 'dry-skin') {
+                        const dmg = Math.max(1,Math.floor(p.maxHp/8)); p.currentHp = Math.max(0,p.currentHp-dmg); updateHpBar(p,dom);
+                    }
+                    if (w === 'snow' && weatherAbility === 'ice-body') {
+                        const heal = Math.max(1,Math.floor(p.maxHp/16)); p.currentHp = Math.min(p.maxHp,p.currentHp+heal); updateHpBar(p,dom);
+                    }
                 }
                 const t = AppState.battle.terrain?.type;
                 if (t === 'grassy' && isGrounded(p) && p.currentHp > 0) {
@@ -9405,6 +9432,7 @@
                 if (Math.random() >= chance) {
                     if (move.nameEn === 'endure') attacker._endureActive = false;
                     attacker.protectChain = 0;
+                    attacker._moveExecutionCallId = (Number(attacker._moveExecutionCallId) || 0) + 1;
                     attacker._lastMoveResolution = {
                         nameEn: move.nameEn, attempted: true, hit: false,
                         missed: false, blocked: false, interrupted: false, immune: false
@@ -9419,6 +9447,7 @@
                 attacker._endureActive = move.nameEn === 'endure';
                 attacker._protected = move.nameEn !== 'endure';
                 attacker._maxGuardProtected = !!move._isMaxGuard;
+                attacker._moveExecutionCallId = (Number(attacker._moveExecutionCallId) || 0) + 1;
                 attacker._lastMoveResolution = {
                     nameEn: move.nameEn, attempted: true, hit: true,
                     missed: false, blocked: false, interrupted: false, immune: false
@@ -9436,6 +9465,7 @@
             const canBypassProtect = canBypassCurrentProtection(attacker, defender, move);
             const blockedByProtect = isBlockedByOpposingProtect(attacker, defender, move);
             if (blockedByProtect && !isSelfSwitchMove && !(isDynamaxMove && !defender._maxGuardProtected) && !canBypassProtect) {
+                attacker._moveExecutionCallId = (Number(attacker._moveExecutionCallId) || 0) + 1;
                 attacker._lastMoveResolution = { nameEn: move.nameEn, attempted: true, hit: false, missed: false, blocked: true, interrupted: false, immune: false };
                 logMsg(`${attacker.name} の ${move.name}！`);
                 await sleep(350);
@@ -9521,6 +9551,15 @@
                 else if (kind === 'terrain') setTerrain(value,5,attacker.name);
                 else if (kind === 'trick-room') setTrickRoom();
                 else if (kind === 'wall') setBattleWall(attackerSide === 'player' ? 'player' : 'enemy', value, attacker);
+                // Record the execution like the core executor does, so Choice
+                // locking and other attempted-move checks see field moves too.
+                // Previously _lastMoveResolution stayed stale from an earlier
+                // move and Choice items never locked onto these moves.
+                attacker._moveExecutionCallId = (Number(attacker._moveExecutionCallId) || 0) + 1;
+                attacker._lastMoveResolution = {
+                    nameEn: move.nameEn, attempted: true, hit: true,
+                    missed: false, blocked: false, interrupted: false, immune: false
+                };
                 await sleep(650);
                 return;
             }
@@ -9533,6 +9572,8 @@
             // such as Protect, Tailwind, and entry hazards still work.
             if (move.priority > 0 && AppState.battle.terrain?.type === 'psychic'
                 && isGrounded(defender) && moveTargetsOpponentPokemonForPriority(move)) {
+                attacker._moveExecutionCallId = (Number(attacker._moveExecutionCallId) || 0) + 1;
+                attacker._lastMoveResolution = { nameEn: move.nameEn, attempted: true, hit: false, missed: false, blocked: true, interrupted: false, immune: false };
                 logMsg(`${defender.name} は サイコフィールドに まもられている！`);
                 await sleep(500);
                 return;
@@ -9913,6 +9954,11 @@
             const move = attacker?.moves?.[moveIdx];
             if (!attacker || !defender || !move) return;
             if (move.nameEn === 'quick-guard') {
+                attacker._moveExecutionCallId = (Number(attacker._moveExecutionCallId) || 0) + 1;
+                attacker._lastMoveResolution = {
+                    nameEn: move.nameEn, attempted: true, hit: true, missed: false,
+                    blocked: false, interrupted: false, immune: false
+                };
                 const side = isPlayerAttacker ? 'player' : 'enemy';
                 AppState.battle.quickGuard[side] = true;
                 logMsg(`${attacker.name} は ファストガードを 使った！`);
@@ -9920,6 +9966,7 @@
                 return;
             }
             if (shouldBlockPriorityTarget(attacker, defender, move)) {
+                attacker._moveExecutionCallId = (Number(attacker._moveExecutionCallId) || 0) + 1;
                 attacker._lastMoveResolution = {
                     nameEn: move.nameEn, attempted: true, hit: false, missed: false,
                     blocked: true, interrupted: false, immune: true
@@ -10654,7 +10701,12 @@
         if (!attacker._outrageContinuationTurn) {
             move.pp = Math.max(0, move.pp - 1);
             const opponent = opponentOf(attacker);
-            if (opponent && normAbility(opponent.ability) === 'pressure' && !isAbilitySuppressed(opponent, attacker)) {
+            // Pressure only taxes moves that target its holder. Self, ally,
+            // side and field moves (Recover, Protect, Stealth Rock, weather,
+            // ...) do not lose the extra PP.
+            const targetsPressureHolder = typeof moveTargetsNonOpponent !== 'function'
+                || !moveTargetsNonOpponent(move);
+            if (targetsPressureHolder && opponent && normAbility(opponent.ability) === 'pressure' && !isAbilitySuppressed(opponent, attacker) && !isDisabledByNeutralizingGas(opponent)) {
                 move.pp = Math.max(0, move.pp - 1);
             }
         }
@@ -10900,18 +10952,26 @@
         for (const {p,dom} of current) {
             if (!p || p.currentHp<=0 || isAbilitySuppressed(p,opponentOf(p))) continue;
             const a=normAbility(p.ability);
-            if (a==='speed-boost') changeStatStage(p,'speed',1,p);
+            // Speed Boost does not activate at the end of the turn its holder
+            // switched in. _fieldEntryTurn records that turn (leads enter on
+            // turn 0, so they do boost at the end of turn 1).
+            if (a==='speed-boost' && Number(p._fieldEntryTurn) !== Number(AppState.battle.turn)) changeStatStage(p,'speed',1,p);
             if (a==='shed-skin' && p.status && Math.random()<0.30) { p.status=null; logMsg(`${p.name} の だっぴで 状態異常が なおった！`); await waitBattle(450); }
-            if (a==='hydration' && getEffectiveWeatherForBattle()==='rain' && p.status) { p.status=null; logMsg(`${p.name} の うるおいボディで 状態異常が なおった！`); await waitBattle(450); }
+            if (a==='hydration' && ['rain','primal-rain'].includes(getEffectiveWeatherForBattle()) && p.status) { p.status=null; logMsg(`${p.name} の うるおいボディで 状態異常が なおった！`); await waitBattle(450); }
             // Poison Heal is handled in applyPoisonResidualDamage so poison damage is replaced, not followed by healing.
-            if (a==='rain-dish' && getEffectiveWeatherForBattle()==='rain') { const d=Math.max(1,Math.floor(p.maxHp/16)); p.currentHp=Math.min(p.maxHp,p.currentHp+d); updateHpBar(p,dom); }
-            if (a==='ice-body' && getEffectiveWeatherForBattle()==='snow') { const d=Math.max(1,Math.floor(p.maxHp/16)); p.currentHp=Math.min(p.maxHp,p.currentHp+d); updateHpBar(p,dom); }
-            if (a==='solar-power' && getEffectiveWeatherForBattle()==='sun') { const d=Math.max(1,Math.floor(p.maxHp/8)); p.currentHp=Math.max(0,p.currentHp-d); updateHpBar(p,dom); }
-            if (a==='dry-skin') {
-                if (getEffectiveWeatherForBattle()==='rain') { const d=Math.max(1,Math.floor(p.maxHp/8)); p.currentHp=Math.min(p.maxHp,p.currentHp+d); updateHpBar(p,dom); }
-                if (getEffectiveWeatherForBattle()==='sun') { const d=Math.max(1,Math.floor(p.maxHp/8)); p.currentHp=Math.max(0,p.currentHp-d); updateHpBar(p,dom); }
+            // Rain Dish / Ice Body / Solar Power / Dry Skin residuals are
+            // applied once in the earlier weather layer (before the weather
+            // counter decrements); they were duplicated here and applied twice.
+            // Harvest: consumed berries leave item === 'none' (a truthy string),
+            // so the old !p.item check never fired.
+            if (a==='harvest' && p._lastBerry && normalizeBattleItemId(p.item) === 'none'
+                && Math.random() < (['sun','primal-sun'].includes(getEffectiveWeatherForBattle()) ? 1 : 0.5)) {
+                p.item = p._lastBerry;
+                logMsg(`${p.name} の しゅうかくで ${ITEMS[p._lastBerry]?.name || p._lastBerry} を ひろった！`);
+                p._lastBerry = null;
+                p._consumedBerry = null;
+                await waitBattle(350);
             }
-            if (a==='harvest' && p._lastBerry && !p.item && Math.random() < (getEffectiveWeatherForBattle()==='sun' ? 1 : 0.5)) p.item=p._lastBerry;
             if (a==='moody') {
                 const rise=['attack','defense','special-attack','special-defense','speed'][Math.floor(Math.random()*5)];
                 const others=['attack','defense','special-attack','special-defense','speed'].filter(s=>s!==rise);
@@ -11115,6 +11175,7 @@
         if (hitsExistingSubstitute && selected.damage_class === 'status' && statusMoveTargetsOpponent && moveName !== 'substitute' && moveName !== 'taunt') {
             // Announce the move before showing that the opponent's Substitute blocked it.
             // This keeps the opponent's attempted move visible in both the battle box and log.
+            attacker._moveExecutionCallId = (Number(attacker._moveExecutionCallId) || 0) + 1;
             attacker._lastMoveResolution = {
                 nameEn: moveName,
                 attempted: true,
@@ -11243,6 +11304,19 @@
             }
         }
         if (moveName === 'baton-pass' && attacker._leechSeed) attacker._batonPassLeechSeed = true;
+        // Baton Pass passes stat stages, confusion and Substitute (Leech Seed
+        // is handled by the existing flag). Snapshot them here, before the
+        // pivot switch clears them on the outgoing Pokemon; the switch layer
+        // applies the snapshot to the incoming Pokemon. Only when the move
+        // actually executed (not sleep/flinch/etc. interruption).
+        if (moveName === 'baton-pass' && !attacker._lastMoveResolution?.interrupted) {
+            attacker._batonPassState = {
+                statStages: { ...(attacker.statStages || {}) },
+                confusionTurns: Number(attacker.confusionTurns) || 0,
+                substituteHp: Number(attacker.substituteHp) || 0,
+                substituteMaxHp: Number(attacker.substituteMaxHp) || 0
+            };
+        }
         // Attacking pivots only switch after the move actually connects. A Protect
         // block, miss, immunity, or charge interruption must never trigger a pivot.
         const isAttackPivotMove = ['u-turn','volt-switch','flip-turn','parting-shot'].includes(moveName);
@@ -11254,7 +11328,8 @@
             && !attacker._lastMoveResolution?.immune
         );
         if (['u-turn','volt-switch','flip-turn','parting-shot','baton-pass','teleport'].includes(moveName)
-            && attacker.currentHp > 0 && attackPivotSucceeded) {
+            && attacker.currentHp > 0 && attackPivotSucceeded
+            && !attacker._lastMoveResolution?.interrupted) {
             const team = attackerSide === 'player' ? AppState.team : AppState.enemyTeam;
             const currentIdx = attackerSide === 'player' ? AppState.battle.playerActiveIdx : AppState.battle.enemyActiveIdx;
             const candidates = team.map((p,i)=>({p,i})).filter(x => x.p.currentHp > 0 && x.i !== currentIdx);
@@ -11272,7 +11347,10 @@
             }
         }
         if (moveName === 'baton-pass' && AppState[attackerSide === 'player' ? 'team' : 'enemyTeam']?.[AppState.battle[attackerSide === 'player' ? 'playerActiveIdx' : 'enemyActiveIdx']] === attacker) {
+            // Switch did not happen (no candidate / blocked): drop the snapshot
+            // so a later ordinary switch cannot inherit it.
             attacker._batonPassLeechSeed = false;
+            attacker._batonPassState = null;
         }
     };
 
@@ -12009,7 +12087,10 @@
             const stillActive = (attackerSide === 'enemy' ? AppState.enemyTeam[AppState.battle.enemyActiveIdx] : AppState.team[AppState.battle.playerActiveIdx]) === attacker;
             const nowResolution = attacker._lastMoveResolution;
             const coreExecutedThisCall = (Number(attacker._moveExecutionCallId) || 0) > moveExecutionCallIdBefore;
-            const attemptedThisCall = coreExecutedThisCall && !!nowResolution && nowResolution.attempted === true;
+            // A move interrupted by sleep/flinch/paralysis/etc. was never used,
+            // so it must not set the Choice lock (or self stat drops below).
+            const attemptedThisCall = coreExecutedThisCall && !!nowResolution && nowResolution.attempted === true
+                && nowResolution.interrupted !== true;
 
             if (holdsChoiceItem && stillActive && !forceChoiceStruggle && attemptedThisCall) {
                 if (isDynamaxedBeforeMove) {
@@ -13065,15 +13146,32 @@
             const outgoing = team?.[oldIdx];
             const outgoingLeechSeed = outgoing?._leechSeed || null;
             const passesLeechSeed = !!outgoing?._batonPassLeechSeed;
+            const batonPassState = outgoing?._batonPassState || null;
             const result = await _executeSwitchWithSeedSupport(side, newIdx);
             const activeIdx = side === 'player' ? AppState.battle.playerActiveIdx : AppState.battle.enemyActiveIdx;
             const incoming = team?.[activeIdx];
             if (activeIdx !== oldIdx && outgoing && outgoing !== incoming) {
                 if (passesLeechSeed && outgoingLeechSeed && incoming) incoming._leechSeed = outgoingLeechSeed;
+                // Baton Pass: stat stages, confusion and Substitute carry over
+                // to the replacement (Substitute HP is the absolute value).
+                if (batonPassState && incoming) {
+                    incoming.statStages = { ...(batonPassState.statStages || {}) };
+                    incoming.confusionTurns = Number(batonPassState.confusionTurns) || 0;
+                    incoming.substituteHp = Number(batonPassState.substituteHp) || 0;
+                    incoming.substituteMaxHp = Number(batonPassState.substituteMaxHp) || 0;
+                    if (typeof updateSubstituteVisual === 'function') updateSubstituteVisual(incoming, side);
+                    logMsg(`${incoming.name} は バトンを受け取った！`);
+                }
                 // Ordinary switching cures the seeded Pokémon; Baton Pass transfers the condition.
                 outgoing._leechSeed = null;
                 outgoing._batonPassLeechSeed = false;
+                outgoing._batonPassState = null;
                 outgoing._unburdenActive = false;
+            } else if (outgoing) {
+                // Switch did not happen; never let a stale snapshot leak into
+                // a later ordinary switch.
+                outgoing._batonPassState = null;
+                outgoing._batonPassLeechSeed = false;
             }
             if (incoming) tryActivateTerrainSeed(incoming);
             return result;
@@ -13340,7 +13438,10 @@
             return { ...move, stat_changes: [], stat_chance: 0 };
         }
 
-        function chargeMovePressureCost(attacker, defender) {
+        function chargeMovePressureCost(attacker, defender, move = null) {
+            // Pressure only taxes moves targeting its holder (Geomancy targets
+            // the user, so it pays the normal cost).
+            if (move && typeof moveTargetsNonOpponent === 'function' && moveTargetsNonOpponent(move)) return 1;
             const pressure = defender && normalizeBattleAbilityId(defender.ability) === 'pressure'
                 && !isAbilitySuppressed(defender, attacker) && !isDisabledByNeutralizingGas(defender);
             return pressure ? 2 : 1;
@@ -13686,7 +13787,7 @@
                 return;
             }
             // A normal two-turn charge spends PP immediately, including extra PP for Pressure.
-            const ppCost = chargeMovePressureCost(attacker, defender);
+            const ppCost = chargeMovePressureCost(attacker, defender, move);
             move.pp = Math.max(0, (Number.isFinite(move.pp) ? move.pp : 1) - ppCost);
             if (actionCheck.message) { logMsg(actionCheck.message); await sleep(250); }
             if (attacker.item === 'none' && attacker._hadItemAtStart) attacker._unburdenActive = true;
@@ -16446,19 +16547,81 @@
                 : AppState.enemyTeam?.[AppState.battle.enemyActiveIdx];
         }
 
+        // Gimmick decisions (player reservation, remote guest flags, AI choice)
+        // are captured before switches resolve, but activation happens after
+        // the switch phase and before moves, matching the main series
+        // (switch -> Mega/Terastal/Dynamax/Ultra Burst -> move). The plan is
+        // plain data in battle state so it survives the entry-hazard-faint
+        // replacement pause and checkpoint rollback; it is consumed exactly
+        // once here. If the gimmick user was forced out during the switch
+        // phase (active index changed) or fainted, that side does not fire.
+        // Remaining move actions are then ordered with post-gimmick state
+        // (Mega Speed, Dynamax Max Guard priority).
+        async function activatePendingGimmicksAndSortMoves(actions, cursor) {
+            const battle = AppState.battle;
+            const plan = battle?._pendingGimmickPlan;
+            if (!plan) return;
+            delete battle._pendingGimmickPlan;
+            if (Number(plan.turn) !== Number(battle.turn)) return;
+            const rule = plan.gimmickRule;
+            for (const side of ['player', 'enemy']) {
+                const spec = plan[side];
+                if (!spec) continue;
+                const activeIdx = side === 'player' ? battle.playerActiveIdx : battle.enemyActiveIdx;
+                if (spec.activeIdx !== activeIdx) continue;
+                const p = activePokemonForSide(side);
+                if (!p || p.currentHp <= 0) continue;
+                battle._onlineCurrentActionSide = side;
+                try {
+                    if (side === 'player') {
+                        if (spec.mega && !battle.playerMegaUsed) await executeMegaEvolution('player');
+                        if (spec.dynamax && !battle.playerDynamaxUsed) {
+                            await executeDynamax('player');
+                            if (DOM.battle.btnDynamax) DOM.battle.btnDynamax.dataset.active = 'false';
+                        }
+                        if (spec.tera && !battle.playerTeraUsed) await executeTerastallization('player');
+                        if (spec.ultraBurst && !battle.playerUltraBurstUsed) {
+                            await executeUltraBurst('player');
+                            if (DOM.battle.btnUltraBurst) DOM.battle.btnUltraBurst.dataset.active = 'false';
+                        }
+                    } else {
+                        if (spec.ultraBurst && canUltraBurst(p) && !battle.enemyUltraBurstUsed) await executeUltraBurst('enemy');
+                        if (rule === 'tera' && spec.tera && !battle.enemyTeraUsed) await executeTerastallization('enemy');
+                        if (rule === 'dynamax' && spec.dynamax && !battle.enemyDynamaxUsed) await executeDynamax('enemy');
+                        if (rule === 'mega' && spec.mega && !battle.enemyMegaUsed && canUseMegaEvolution(p)) await executeMegaEvolution('enemy');
+                    }
+                } finally {
+                    delete battle._onlineCurrentActionSide;
+                }
+            }
+            const remaining = actions.slice(cursor);
+            if (remaining.length > 1 && remaining.every(entry => entry?.action?.type === 'move')) {
+                const moveForOrder = entry => {
+                    const pokemon = activePokemonForSide(entry.actor);
+                    const move = pokemon?.moves?.[Number(entry.action.moveIndex)] || null;
+                    return pokemon && move && pokemon.isDynamaxed ? getDynamaxMove(pokemon, move) : move;
+                };
+                remaining.sort((a, b) => compareActionOrder(
+                    activePokemonForSide(a.actor), moveForOrder(a),
+                    activePokemonForSide(b.actor), moveForOrder(b),
+                    false, false
+                ));
+                actions.splice(cursor, remaining.length, ...remaining);
+            }
+        }
+
         // If entry hazards KO a switch-in, replace it before the remaining chosen
         // action runs. The player's remaining action list is saved while the forced
         // replacement menu is open, then resumed by completeForcedSwitch.
         async function resolveEntryFaintBeforeNextAction(side, remainingActions = []) {
             const active = activePokemonForSide(side);
             if (!active || active.currentHp > 0) return false;
-            // Let already-selected opposing actions resolve (and fail for lack of a
-            // living target) before opening the forced replacement for a hazard KO.
-            if (Array.isArray(remainingActions) && remainingActions.length > 0) {
-                const deferred = AppState.battle._deferredEntryFaintSides || (AppState.battle._deferredEntryFaintSides = []);
-                if (!deferred.includes(side)) deferred.push(side);
-                return false;
-            }
+            // A switch-in KO'd by entry hazards is replaced immediately, before
+            // the remaining already-selected action resolves, so that action
+            // targets the replacement (main-series behaviour). For the player
+            // the remaining actions are preserved in _pendingTurnContinuation
+            // while the replacement menu is open and resumed afterwards; the
+            // AI / remote opponent is replaced synchronously below.
             if (side === 'player') {
                 AppState.battle._pendingTurnContinuation = {
                     actions: Array.isArray(remainingActions) ? remainingActions : [],
@@ -16531,6 +16694,77 @@
             return false;
         }
 
+        // Shared turn tail for the main action loop and the resumed-action
+        // loop. Ordering (main-series):
+        //   1. entry-hazard faints still queued from older flows,
+        //   2. if the battle is already decided (a side has no living Pokemon
+        //      at all, or _battleEnded is set) announce the result WITHOUT
+        //      running end-of-turn residuals,
+        //   3. end-of-turn residuals exactly once per turn number, even if an
+        //      active Pokemon fainted to a move this turn (the survivor and
+        //      the field still advance),
+        //   4. faint replacement / result handling via checkBattleEnd, which
+        //      also resolves simultaneous faints produced by the residuals.
+        // Returns true when the caller must stop (result screen, replacement
+        // menu, or a paused continuation); false to show the command menu.
+        // The per-turn marker makes re-entry safe: after the player picks a
+        // replacement for a residual KO, completeForcedSwitch does not resume
+        // a continuation, and even if it did, residuals would not run twice.
+        // A checkpoint rollback restores the marker with the rest of the
+        // battle state, so a retried turn still gets its residual phase.
+        async function finishTurnAfterActions() {
+            const battle = AppState.battle;
+            if (!battle) return true;
+            // A plan that never reached a move action (double switch, or the
+            // remaining move was cancelled by an entry faint) must not leak
+            // into the next turn.
+            delete battle._pendingGimmickPlan;
+            if (await resolveDeferredEntryFaints()) return true;
+            if (battle._entryFaintBattleEnded) {
+                delete battle._entryFaintBattleEnded;
+                return true;
+            }
+            if (battle._battleEnded) return true;
+
+            const playerTeamAlive = (AppState.team || []).some(p => p && Number(p.currentHp) > 0);
+            const enemyTeamAlive = (AppState.enemyTeam || []).some(p => p && Number(p.currentHp) > 0);
+            if (!playerTeamAlive || !enemyTeamAlive) {
+                // Decided battle: no residual phase. tickDynamaxTurnCounters is
+                // idempotent per turn and only expires Dynamax counters.
+                tickDynamaxTurnCounters();
+                await checkBattleEnd();
+                return true;
+            }
+
+            const playerActive = activePokemonForSide('player');
+            const enemyActive = activePokemonForSide('enemy');
+            const anyActiveFainted = (!!playerActive && Number(playerActive.currentHp) <= 0)
+                || (!!enemyActive && Number(enemyActive.currentHp) <= 0);
+            // A non-faint forced switch (Emergency Exit, Red Card, pivot move
+            // awaiting the player's choice, ...) pauses the turn before the
+            // residual phase, preserving the previous flow for those paths.
+            if (battle.forcedSwitch && !anyActiveFainted) return true;
+
+            const turnNo = Number(battle.turn) || 0;
+            if (Number(battle._endOfTurnProcessedTurn) !== turnNo) {
+                battle._endOfTurnProcessedTurn = turnNo;
+                try {
+                    await processEndOfTurn();
+                } finally {
+                    // processEndOfTurn includes many optional effect wrappers.
+                    // The tick is idempotent per battle turn, so this safety
+                    // call cannot double-count.
+                    tickDynamaxTurnCounters();
+                }
+                try { await resolvePendingEjectPackSwitches({reason:'end-turn'}); }
+                catch (ejectError) { reportBattleActionError('player', activePokemonForSide('player'), 'だっしゅつパック', ejectError, 'ターン終了時の持ち物処理'); }
+            }
+            if (battle._battleEnded) return true;
+            if (await checkBattleEnd()) return true;
+            if (battle.forcedSwitch) return true;
+            return false;
+        }
+
         async function resumePendingTurnContinuation() {
             const pending = AppState.battle?._pendingTurnContinuation;
             if (!pending) return false;
@@ -16542,6 +16776,9 @@
             let stoppedByBattleEnd = false;
             try {
                 for (let cursor = 0; cursor < actions.length; cursor++) {
+                    if (actions[cursor]?.action?.type === 'move' && AppState.battle._pendingGimmickPlan) {
+                        await activatePendingGimmicksAndSortMoves(actions, cursor);
+                    }
                     const turn = actions[cursor];
                     if (!turn?.action) continue;
                     if (AppState.battle._turnIntents?.[turn.actor]) {
@@ -16604,17 +16841,11 @@
                         }
                     }
                 }
-                if (await resolveDeferredEntryFaints()) { stoppedByBattleEnd = !!AppState.battle._battleEnded; return true; }
-                if (await checkBattleEnd()) { stoppedByBattleEnd = true; return true; }
-                if (AppState.battle.forcedSwitch) return true;
-                try {
-                    await processEndOfTurn();
-                } finally {
-                    tickDynamaxTurnCounters();
-                }
-                try { await resolvePendingEjectPackSwitches({reason:'continued-end-turn'}); }
-                catch (ejectError) { reportBattleActionError('player', activePokemonForSide('player'), 'だっしゅつパック', ejectError, '交代後のターン終了処理'); }
-                if (await checkBattleEnd()) { stoppedByBattleEnd = true; return true; }
+                // Same ordering as the main turn loop: end-of-turn residuals
+                // first, then faint replacement / result handling. The helper
+                // is idempotent per turn, so re-entering after a replacement
+                // choice cannot run the residual phase twice.
+                if (await finishTurnAfterActions()) { stoppedByBattleEnd = true; return true; }
                 completed = true;
                 return true;
             } catch (error) {
@@ -20066,6 +20297,49 @@
             return result;
         };
 
+        // Final PP / lock accounting: PP is spent by an inner wrapper before
+        // the core action-condition check, so a move interrupted by sleep,
+        // freeze, paralysis, flinch, confusion self-hit or infatuation used
+        // to lose PP (including Pressure's extra PP) even though it was never
+        // used. Refund exactly what this call spent when the resolution
+        // record produced by this call says it was interrupted. Charge-move
+        // release turns spend no PP in that call, so they are never refunded;
+        // rampage repeats likewise. Also undo last-move / lock bookkeeping
+        // that inner layers recorded for a move that never executed.
+        const __executeMoveBeforePpRefundFinal = executeMove;
+        executeMove = async function(attackerSide, moveIdx, ...args) {
+            const attacker = activePokemonForSide(attackerSide);
+            const moveBefore = attacker?.moves?.[moveIdx] || null;
+            const moveNameBefore = moveBefore?.nameEn || null;
+            const ppBefore = Number.isFinite(moveBefore?.pp) ? moveBefore.pp : null;
+            const resolutionBefore = attacker?._lastMoveResolution || null;
+            const lastMoveNameBefore = attacker?.lastMoveName ?? null;
+            const lockedMoveBefore = attacker?._lockedMoveName ?? null;
+            const choiceLockBefore = attacker?._choiceLockedMove ?? null;
+            const result = await __executeMoveBeforePpRefundFinal(attackerSide, moveIdx, ...args);
+            if (!attacker || !moveNameBefore) return result;
+            const resolution = attacker._lastMoveResolution;
+            const interruptedThisCall = !!resolution && resolution !== resolutionBefore
+                && resolution.interrupted === true && resolution.nameEn === moveNameBefore;
+            if (!interruptedThisCall) return result;
+            if (ppBefore !== null) {
+                const moveAfter = (attacker.moves || []).find(m => m?.nameEn === moveNameBefore);
+                if (moveAfter && Number.isFinite(moveAfter.pp) && moveAfter.pp < ppBefore) {
+                    const cap = Number.isFinite(moveAfter.maxPp) ? moveAfter.maxPp : ppBefore;
+                    moveAfter.pp = Math.min(cap, ppBefore);
+                }
+            }
+            if (attacker.lastMoveName === moveNameBefore && lastMoveNameBefore !== moveNameBefore) {
+                attacker.lastMoveName = lastMoveNameBefore;
+            }
+            if (!lockedMoveBefore && attacker._lockedMoveName === moveNameBefore) {
+                attacker._lockedMoveName = null;
+            }
+            if (!choiceLockBefore && attacker._choiceLockedMove === moveNameBefore) {
+                attacker._choiceLockedMove = null;
+            }
+            return result;
+        };
 
 </script>
 </body>
