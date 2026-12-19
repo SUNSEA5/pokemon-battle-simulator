@@ -10745,6 +10745,7 @@
         // changes abilities (Mummy / Wandering Spirit) during a multi-hit move.
         if (normalizeBattleAbilityId(attacker.ability) !== 'poison-touch'
             || isDisabledByNeutralizingGas(attacker)) return;
+        if (context) context.contactCallbackSeen = true;
         if (Math.random() < 0.30 && context) {
             context.poisonTouchProcCount = (Number(context.poisonTouchProcCount) || 0) + 1;
         }
@@ -20260,6 +20261,7 @@
 
             const selectedMove = attacker.moves?.[moveIdx];
             const selectedMoveName = __finalMoveIdForFix(selectedMove);
+            const defenderHpBeforePoisonTouch = Math.max(0, Number(defender?.currentHp) || 0);
             const ownsPoisonContext = !attacker._poisonTouchActionContext;
             if (ownsPoisonContext) {
                 attacker._poisonTouchActionContext = {
@@ -20325,6 +20327,24 @@
                 if (ownsPoisonContext) {
                     const context = attacker._poisonTouchActionContext;
                     delete attacker._poisonTouchActionContext;
+                    // Fallback: some damage paths never invoke the contact
+                    // callback, so Poison Touch never rolled (25 contact hits
+                    // in playtesting produced no proc). If the callback was
+                    // not seen but a damaging contact move clearly hit and
+                    // removed HP, roll once here. When the callback did run,
+                    // its per-hit rolls remain authoritative (no double roll).
+                    if (!thrown && context && !context.contactCallbackSeen
+                        && normalizeBattleAbilityId(attacker.ability) === 'poison-touch'
+                        && !isDisabledByNeutralizingGas(attacker)
+                        && selectedMove && selectedMove.damage_class !== 'status'
+                        && (doesMoveMakeContactForBattle(selectedMove, attacker)
+                            || MOVE_CONTACT_FALLBACK_FOR_DAMAGE.has(selectedMoveName))
+                        && defender && Number(defender.currentHp) > 0
+                        && Number(defender.currentHp) < defenderHpBeforePoisonTouch
+                        && attacker._lastMoveResolution?.hit === true
+                        && Math.random() < 0.30) {
+                        context.poisonTouchProcCount = 1;
+                    }
                     if (!thrown && Number(context?.poisonTouchProcCount) > 0) {
                         const poisoned = __resolvePoisonTouchAfterMove(attacker, defender, context, selectedMoveName);
                         if (poisoned) await sleep(450);
