@@ -17007,7 +17007,11 @@
         const _startBattleBeforeFieldEntryTracking = startBattleFromPreview;
         startBattleFromPreview = async function(...args) {
             const result = await _startBattleBeforeFieldEntryTracking(...args);
-            const enteredAt = Number(AppState.battle?.turn) || 0;
+            // Leads enter before the first turn resolves (battle.turn is the
+            // resolved-turn count, 0 during turn 1), so record entry as one
+            // less. Otherwise first-turn-only moves (Fake Out / First
+            // Impression) always failed for leads while working after a switch.
+            const enteredAt = (Number(AppState.battle?.turn) || 0) - 1;
             setFieldEntryTurn(AppState.team?.[AppState.battle.playerActiveIdx], enteredAt);
             setFieldEntryTurn(AppState.enemyTeam?.[AppState.battle.enemyActiveIdx], enteredAt);
             renderBattleUI();
