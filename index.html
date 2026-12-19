@@ -7708,7 +7708,7 @@
                 } catch (_) { /* display name fallback below */ }
                 if (!pkmn.nameJa) pkmn.nameJa = speciesNameJa;
                 pkmn.name = getMegaEvolutionDisplayName(pkmn, speciesNameJa, targetName) || speciesNameJa;
-                if(dom.sprite) { dom.sprite.classList.remove('anim-mega'); dom.sprite.src = pkmn.spriteBack || pkmn.spriteFront; dom.sprite.style.filter = 'drop-shadow(0 0 10px rgba(200,100,255,0.8))'; }
+                if(dom.sprite) { dom.sprite.classList.remove('anim-mega'); dom.sprite.src = isPlayer ? (pkmn.spriteBack || pkmn.spriteFront) : (pkmn.spriteFront || pkmn.spriteBack); dom.sprite.style.filter = 'drop-shadow(0 0 10px rgba(200,100,255,0.8))'; }
                 logMsg(`${pkmn.name} は メガシンカした！`);
                 await sleep(900);
                 // Entry abilities of the new form (Drought, Intimidate, ...)
@@ -7887,7 +7887,9 @@
                 pokemon.spriteFront = data.sprites.front_default || data.sprites.other?.['official-artwork']?.front_default;
                 pokemon.spriteBack = data.sprites.back_default || data.sprites.front_default;
                 pokemon.stanceForm = form;
-                if (dom?.sprite) dom.sprite.src = form === 'blade' ? pokemon.spriteFront : pokemon.spriteBack;
+                if (dom?.sprite) dom.sprite.src = AppState.team?.includes(pokemon)
+                    ? (pokemon.spriteBack || pokemon.spriteFront)
+                    : (pokemon.spriteFront || pokemon.spriteBack);
                 logMsg(`${pokemon.name} は ${form === 'blade' ? 'ブレードフォルム' : 'シールドフォルム'} になった！`);
                 await sleep(350);
             } catch (e) { console.error('Stance Change failed', e); }
