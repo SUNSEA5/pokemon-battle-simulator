@@ -923,6 +923,20 @@
             }
             return team;
         }
+        // Online-received teams have move URLs stripped for safety. If such a
+        // team becomes the builder team, the editor's move selects (keyed by
+        // URL) would show empty even though the moves are still there.
+        // Rebuild the canonical PokeAPI URL from the move's English name.
+        function normalizeMoveUrls(team) {
+            for (const pokemon of (Array.isArray(team) ? team : [])) {
+                for (const move of (Array.isArray(pokemon?.moves) ? pokemon.moves : [])) {
+                    if (move && !move.url && /^[a-z0-9-]+$/.test(String(move.nameEn || ''))) {
+                        move.url = `${API_BASE}/move/${move.nameEn}`;
+                    }
+                }
+            }
+            return team;
+        }
         let speciesSearchCache = null;
         const variantLabelCache = new Map();
 
@@ -1551,6 +1565,7 @@
             if (!record?.team || !Array.isArray(record.team)) throw new Error('構築データが見つかりません。');
             AppState.team = [...deepClone(record.team), null, null, null, null, null].slice(0,6);
             removeUnavailableMoves(AppState.team);
+            normalizeMoveUrls(AppState.team);
             const removedDuplicates = clearDuplicateHeldItems(AppState.team);
             AppState.battleSettings = {
                 difficulty: record.settings?.difficulty || 'normal',
@@ -1860,6 +1875,7 @@
                 if (!data?.team?.length) return;
                 AppState.team = [...deepClone(data.team), null, null, null, null, null].slice(0,6);
                 removeUnavailableMoves(AppState.team);
+                normalizeMoveUrls(AppState.team);
                 const removedDuplicates = clearDuplicateHeldItems(AppState.team);
                 AppState.battleSettings = {
                     difficulty:data.settings?.difficulty || 'normal',
@@ -3795,7 +3811,15 @@
                 });
                 for(let i=0; i<4; i++) {
                     const ms = document.getElementById(`move${i+1}`);
-                    if(ms && existingConfig.moves?.[i]) ms.value = existingConfig.moves[i].url;
+                    const existingMove = existingConfig.moves?.[i];
+                    if(ms && existingMove) {
+                        ms.value = existingMove.url || '';
+                        if (!ms.value && existingMove.nameEn) {
+                            const match = [...ms.options].find(option => option.title === existingMove.nameEn
+                                || option.value.endsWith(`/move/${existingMove.nameEn}`));
+                            if (match) ms.value = match.value;
+                        }
+                    }
                 }
                 if (DOM.builder.itemSelect) DOM.builder.itemSelect.value = existingConfig.item || (isOgerponConfig(AppState.tempEditPokemon) ? getOgerponMaskForForm(data.name) : 'none');
                 AppState.tempEditPokemon.megaFormName = existingConfig.megaFormName || null;
@@ -5023,6 +5047,8 @@
 
             try {
                 await executeSwitch('player', newIdx);
+                // Entry abilities such as Intimidate can trigger Eject Pack.
+                await resolvePendingEjectPackSwitches({reason:'faint-replacement'});
                 const active = AppState.team[AppState.battle.playerActiveIdx];
                 if (active && active.currentHp <= 0) {
                     // Resolve replacement KOs normally, including the edge case where
@@ -9051,6 +9077,8 @@
                     if (!nextPokemon || nextPokemon.currentHp <= 0 || nextIdx === AppState.battle.enemyActiveIdx) throw new Error('相手の交代先が不正です。');
                     AppState.battle.isAnimating = true;
                     await executeSwitch('enemy', nextIdx);
+                    // Entry abilities such as Intimidate can trigger Eject Pack.
+                    await resolvePendingEjectPackSwitches({reason:'faint-replacement'});
                     delete AppState.battle._onlineForcedSwitchPending;
                     delete AppState.battle._onlineForcedSwitchReason;
                     delete AppState.battle._onlineForcedSwitchCandidates;
@@ -9064,6 +9092,8 @@
                     let nextIdx = team.findIndex((p,i) => p !== pkmn && p.currentHp > 0 && !blocked.includes(i));
                     if (nextIdx < 0) nextIdx = team.findIndex(p => p !== pkmn && p.currentHp > 0);
                     await executeSwitch('enemy', nextIdx);
+                    // Entry abilities such as Intimidate can trigger Eject Pack.
+                    await resolvePendingEjectPackSwitches({reason:'faint-replacement'});
                     AppState.battle.isAnimating = false;
                     enableControls(true);
                     logMsg("どうする？");
@@ -13026,7 +13056,7 @@
         function applyDownloadAbilityEffect(pokemon) {
             if (!pokemon || normalizeBattleAbilityId(pokemon.ability) !== 'download'
                 || isDisabledByNeutralizingGas(pokemon)) return false;
-            const foe = opponentOf(pokemon);
+            const foe = getActiveOpponent(pokemon);
             if (!foe) return false;
             const comparisonDefense = getDownloadComparisonStat(foe, 'defense');
             const comparisonSpecialDefense = getDownloadComparisonStat(foe, 'special-defense');
@@ -19610,7 +19640,7 @@
                     }
 
                     logMsg(`${holder.name} の だっしゅつパック！`);
-                    await waitBattle(350);
+                    await sleep(350);
                     battle._ejectPackSwitchInProgress = true;
                     let switched = false;
                     try {
@@ -19648,7 +19678,7 @@
                         break;
                     }
                     switchedAtLeastOnce = true;
-                    await waitBattle(250);
+                    await sleep(250);
                     // If the incoming Pokémon was hit by Sticky Web, process its own
                     // Eject Pack only after all of its entry abilities have completed.
                 }
