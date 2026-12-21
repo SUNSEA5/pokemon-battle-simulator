@@ -7817,6 +7817,7 @@
             // Previously they survived in the back and resumed on re-entry,
             // and their turn counters never ticked while benched.
             oldPokemon.tauntTurns = 0;
+            oldPokemon.healBlockTurns = 0;
             oldPokemon.disableTurns = 0;
             oldPokemon.disableMove = null;
             oldPokemon.infatuated = false;
@@ -11382,6 +11383,11 @@
             await sleep(650);
             return;
         }
+        if (Number(attacker.healBlockTurns || 0) > 0 && (isHealingMove(selected) || selected.nameEn === 'rest')) {
+            logMsg(`${attacker.name} は かいふくふうじで 回復できない！`);
+            await sleep(650);
+            return;
+        }
         if (attacker.disableTurns > 0 && attacker.disableMove === selected.nameEn) {
             logMsg(`${selected.name} は かなしばりで つかえない！`);
             await sleep(650);
@@ -11485,6 +11491,15 @@
             && !attacker._lastMoveResolution?.immune) {
             defender.tauntTurns = 3;
             logMsg(`${defender.name} は ちょうはつされた！`);
+            await sleep(550);
+        }
+        if (moveName === 'heal-block' && defender.currentHp > 0
+            && attacker._lastMoveResolution?.hit === true
+            && !attacker._lastMoveResolution?.blocked
+            && !attacker._lastMoveResolution?.missed
+            && !attacker._lastMoveResolution?.immune) {
+            defender.healBlockTurns = 5;
+            logMsg(`${defender.name} は かいふくふうじを うけた！`);
             await sleep(550);
         }
         if (moveName === 'encore' && defender.currentHp > 0 && previousMoveName) {
@@ -11631,6 +11646,7 @@
                 const p = side === 'player' ? AppState.team[AppState.battle.playerActiveIdx] : AppState.enemyTeam[AppState.battle.enemyActiveIdx];
                 if (!p || p.currentHp <= 0) continue;
                 if (p.tauntTurns > 0) p.tauntTurns -= 1;
+                if (p.healBlockTurns > 0) p.healBlockTurns -= 1;
                 if (p.encoreTurns > 0) { p.encoreTurns -= 1; if (p.encoreTurns <= 0) p.encoreMove = null; }
                 if (p.disableTurns > 0) { p.disableTurns -= 1; if (p.disableTurns <= 0) p.disableMove = null; }
                 if (p._leechSeed) {
@@ -13551,7 +13567,14 @@
                 const isAlwaysCostMove = ['steel-beam','mind-blown'].includes(resolvedMoveId);
                 const isHitCostMove = ['chloroblast','struggle'].includes(resolvedMoveId);
                 const shouldPayFixedCost = fixedSelfCost && (
-                    (isAlwaysCostMove && attempted) || (isHitCostMove && resolution.hit === true)
+                    (isAlwaysCostMove && attempted)
+                    || (resolvedMoveId === 'chloroblast' && resolution.hit === true)
+                    // Struggle pays 1/4 max HP whenever it connects, even if
+                    // Wonder Guard / Substitute prevented HP damage (hit flag
+                    // is only set on actual HP loss in those paths).
+                    || (resolvedMoveId === 'struggle' && attempted
+                        && resolution.missed !== true && resolution.blocked !== true
+                        && resolution.immune !== true && resolution.interrupted !== true)
                 );
                 if (shouldPayFixedCost && attacker.currentHp > 0) {
                     await applyMoveRecoil(attacker, attackDom, resolvedMove, { damageDealt: 0 });
