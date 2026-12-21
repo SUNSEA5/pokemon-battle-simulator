@@ -4716,6 +4716,9 @@
         // but they must not turn a super-effective label into a neutral one.
         function getPureTypeEffectiveness(moveType, defender, attacker=null, move=null) {
             if (!defender) return 1;
+            // Struggle deals typeless damage: neutral against every type
+            // (including Ghost) and it hits through Wonder Guard.
+            if (String(move?.nameEn || '').toLowerCase() === 'struggle') return 1;
             if (moveType === 'stellar') return defender.isTerastallized ? 2 : 1;
             const attackerAbility = normalizeBattleAbilityId(attacker?.ability);
             const bypass = ['mold-breaker','teravolt','turboblaze'].includes(attackerAbility)
@@ -8720,7 +8723,9 @@
             const pureTypeMultForDamage = getPureTypeEffectiveness(move.type, defender, attacker, move);
             const defensiveAbilityMult = pureTypeMultForDamage > 0
                 ? typeMult / pureTypeMultForDamage : 1;
-            const stab = getStabMultiplier(attacker, move.type);
+            // Typeless Struggle never receives STAB, even from a Normal type.
+            const stab = String(move.nameEn || '').toLowerCase() === 'struggle'
+                ? 1 : getStabMultiplier(attacker, move.type);
             if (typeMult === 0 && move.power > 0) {
                 attacker._lastMoveResolution.immune = true;
                 logMsg(`${defender.name} には こうかがない！`);
@@ -10670,7 +10675,12 @@
             if (moveType === 'explosion' && a === 'damp') return 0;
         }
         let mult = _getTypeMultiplierAbility(moveType, defender);
-        if (move && typeof specialTypeMultiplierFactor === 'function') {
+        // Struggle is typeless: ignore the type chart (Ghost immunity,
+        // Rock/Steel resistance) and Wonder Guard below. Defensive
+        // ability modifiers further down (Fluffy, Multiscale, ...) still apply.
+        const isStruggleMove = String(move?.nameEn || '').toLowerCase() === 'struggle';
+        if (isStruggleMove) mult = 1;
+        if (!isStruggleMove && move && typeof specialTypeMultiplierFactor === 'function') {
             mult *= specialTypeMultiplierFactor(move, defender);
         }
         // Strong weather conditions.
@@ -10694,7 +10704,7 @@
         if (!isAbilitySuppressed(defender, attacker) && a === 'multiscale' && defender.currentHp === defender.maxHp) mult *= 0.5;
         if (!isAbilitySuppressed(defender, attacker) && a === 'shadow-shield' && defender.currentHp === defender.maxHp) mult *= 0.5;
         if (!isAbilitySuppressed(defender, attacker) && a === 'water-absorb' && moveType === 'water') mult = 0;
-        if (!isAbilitySuppressed(defender, attacker) && a === 'wonder-guard' && mult > 0 && mult <= 1) mult = 0;
+        if (!isStruggleMove && !isAbilitySuppressed(defender, attacker) && a === 'wonder-guard' && mult > 0 && mult <= 1) mult = 0;
         if (attacker && ['scrappy','minds-eye'].includes(normAbility(attacker.ability)) && (moveType==='normal' || moveType==='fighting') && (defender.types||[]).includes('ghost') && mult===0) {
             const otherTypes=(defender.types||[]).filter(t=>t!=='ghost');
             mult=otherTypes.reduce((m,t)=>m*(typeEffectiveness[moveType]?.[t] ?? 1),1);
@@ -21680,6 +21690,43 @@
             const text = _formatBattleFieldSidePhase4Base(side);
             if (!AppState.battle.hazards?.[side]?.steelSpikes) return text;
             return text === 'なし' ? 'はがねのとげ' : `はがねのとげ / ${text}`;
+        };
+
+        // Poltergeist reveals the target's item and fails without one;
+        // PP-exhausted moves must not be selectable (wasting the turn).
+        const __executeMoveBeforePoltergeist = executeMove;
+        executeMove = async function(attackerSide, moveIdx, ...args) {
+            const attacker = attackerSide === 'player' ? AppState.team?.[AppState.battle.playerActiveIdx] : AppState.enemyTeam?.[AppState.battle.enemyActiveIdx];
+            const defender = attackerSide === 'player' ? AppState.enemyTeam?.[AppState.battle.enemyActiveIdx] : AppState.team?.[AppState.battle.playerActiveIdx];
+            const move = attacker?.moves?.[moveIdx];
+            if (move?.nameEn === 'poltergeist' && defender) {
+                const itemId = normalizeBattleItemId(defender.item);
+                if (!itemId || itemId === 'none' || defender.itemRemoved) {
+                    logMsg(`${attacker.name} の ポルターガイスト！`);
+                    await sleep(450);
+                    logMsg('しかし うまく きまらなかった！');
+                    attacker._lastMoveResolution = { nameEn:'poltergeist', attempted:true, hit:false, missed:false, blocked:false, interrupted:false, immune:false };
+                    await sleep(550);
+                    return;
+                }
+                const itemName = ITEMS[itemId]?.name || TYPICAL_ITEM_JA[String(itemId).replace(/[^a-z0-9]/g,'')] || itemId;
+                logMsg(`${defender.name} の ${itemName} が あばれだした！`);
+                await sleep(550);
+            }
+            return __executeMoveBeforePoltergeist(attackerSide, moveIdx, ...args);
+        };
+        const __handlePlayerActionBeforePpGuard = handlePlayerAction;
+        handlePlayerAction = async function(playerAction, ...args) {
+            if (playerAction?.type === 'move' && !playerAction.struggle) {
+                const p = AppState.team?.[AppState.battle.playerActiveIdx];
+                const move = p?.moves?.[playerAction.moveIndex];
+                const allOut = (p?.moves || []).length > 0 && p.moves.every(m => (Number(m?.pp) || 0) <= 0);
+                if (move && Number(move.pp) <= 0 && !allOut && !p._chargeState && !p._outrageContinuationTurn) {
+                    logMsg(`${move.name} の PPが きれている！`);
+                    return;
+                }
+            }
+            return __handlePlayerActionBeforePpGuard(playerAction, ...args);
         };
 
 </script>
