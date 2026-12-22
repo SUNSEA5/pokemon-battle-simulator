@@ -4629,19 +4629,31 @@
         function handleSurrenderButtonClick() {
             cacheDOM();
             const online = !!ONLINE_SESSION;
-            const armedText = online ? '本当に退出する？' : '本当に降参する？';
+            const onlineInBattle = online
+                && !document.getElementById('screenBattle')?.classList.contains('hidden')
+                && !AppState.battle?._battleEnded;
+            const armedText = online && !onlineInBattle ? '本当に退出する？' : '本当に降参する？';
             if (!armOrConfirmTwoStep(DOM.battle.btnRun, online ? 'online-leave-room' : 'surrender', armedText)) {
                 // Local-only prompt: write the message box directly instead
                 // of logMsg(), which would also record the prompt in the
                 // battle log and stream it to the online opponent.
                 if (DOM.battle.msg) {
-                    DOM.battle.msg.textContent = online
+                    DOM.battle.msg.textContent = online && !onlineInBattle
                         ? 'フレンド対戦を終了してルームから退出しますか？ もう一度「本当に退出する？」を押すと退出します。'
                         : '勝負から逃げ出しますか？ もう一度「本当に降参する？」を押すと降参します。';
                 }
                 return;
             }
-            if (online) onlineLeaveRoom();
+            if (online) {
+                // Leaving mid-battle is a surrender: show the defeat result
+                // screen (like offline) instead of silently returning to
+                // the builder. The opponent sees the victory result when
+                // this side's presence disappears from the room.
+                const shown = onlineInBattle && onlineShowLeaveResult(false);
+                Promise.resolve(onlineLeaveRoom(shown ? {keepBattleScreen:true} : undefined))
+                    .then(() => { if (shown) onlineSetRoomStatus('降参しました。対戦に負けました。'); })
+                    .catch(error => console.warn('Room cleanup failed:', error));
+            }
             else surrenderBattle();
         }
 
@@ -15802,8 +15814,15 @@
         async function onlineHandleRoomValue(room) {
             if (!ONLINE_SESSION) return;
             if (!room?.meta) {
-                onlineSetRoomStatus('ルームが終了しました。');
-                onlineLeaveRoom().catch(error => console.warn('Room cleanup failed:', error));
+                // The room disappearing mid-battle means the host left,
+                // i.e. surrendered: show the victory result screen instead
+                // of silently returning to the builder. After a decided
+                // battle _battleEnded is set and this stays a plain close.
+                const shown = ONLINE_SESSION.localPhase === 'battle' && onlineShowLeaveResult(true);
+                onlineSetRoomStatus(shown ? '相手が降参しました。対戦に勝ちました。' : 'ルームが終了しました。');
+                Promise.resolve(onlineLeaveRoom(shown ? {keepBattleScreen:true} : undefined))
+                    .then(() => { if (shown) onlineSetRoomStatus('相手が降参しました。対戦に勝ちました。'); })
+                    .catch(error => console.warn('Room cleanup failed:', error));
                 return;
             }
             const isHost = ONLINE_SESSION.role === 'host';
@@ -15838,8 +15857,16 @@
             }
 
             if (isHost && !room.players?.guest && ONLINE_SESSION.localPhase !== 'waiting') {
-                onlineSetRoomStatus('友だちが退出しました。このルームを閉じて新しいルームを作成します。');
-                await onlineLeaveRoom();
+                // The guest leaving mid-battle is a surrender: show the
+                // victory result screen instead of silently returning to
+                // the builder (observed 2026-12-22, when the host screen
+                // jumped straight back with no result shown).
+                const shown = ONLINE_SESSION.localPhase === 'battle' && onlineShowLeaveResult(true);
+                onlineSetRoomStatus(shown
+                    ? '相手が降参しました。対戦に勝ちました。'
+                    : '友だちが退出しました。このルームを閉じて新しいルームを作成します。');
+                await onlineLeaveRoom(shown ? {keepBattleScreen:true} : undefined);
+                if (shown) onlineSetRoomStatus('相手が降参しました。対戦に勝ちました。');
                 return;
             }
 
@@ -16486,7 +16513,53 @@
             onlineShowActionStatus(phase === 'battle' ? `ルーム ${code} に再接続しました。` : `ルーム ${code} に参加しました。ホストが構築を確認しています。`);
         }
 
-        async function onlineLeaveRoom() {
+        // Result screen for a battle decided by one side leaving
+        // (surrender). Returns false when there is no undecided battle on
+        // screen, so callers fall back to the plain leave/close flow.
+        // The room cleanup itself is still onlineLeaveRoom's job; pass
+        // {keepBattleScreen:true} there so it does not jump straight back
+        // to the builder and hide this result.
+        function onlineShowLeaveResult(won) {
+            if (!AppState.battle || AppState.battle._battleEnded) return false;
+            if (document.getElementById('screenBattle')?.classList.contains('hidden')) return false;
+            cacheDOM();
+            AppState.battle._battleEnded = true;
+            AppState.battle.isAnimating = false;
+            AppState.battle.forcedSwitch = false;
+            AppState.battle._forcedSwitchReason = null;
+            delete AppState.battle._pendingTurnContinuation;
+            delete AppState.battle._turnIntents;
+            if (DOM.battle.switchModal) DOM.battle.switchModal.classList.add('hidden');
+            // Disable controls BEFORE creating the return button, or
+            // enableControls(false) would disable it too (same trap as
+            // onlineRenderEndState).
+            enableControls(false);
+            logMsg(won
+                ? '相手は 降参した！<br>勝負に 勝った！'
+                : '勝負から 逃げ出した！<br>目の前が まっくらになった...');
+            if (DOM.battle.moves) {
+                DOM.battle.moves.innerHTML = '<button id="btnReturnBuilder" class="col-span-2 bg-blue-600 hover:bg-blue-500 text-white rounded font-bold text-lg border-2 border-blue-400 p-2">構築画面へ戻る</button>';
+                document.getElementById('btnReturnBuilder')?.addEventListener('click', () => {
+                    if (ONLINE_SESSION) onlineLeaveRoom();
+                    else returnToBuilder();
+                });
+            }
+            DOM.battle.btnSwitch?.classList.add('hidden');
+            DOM.battle.btnRun?.classList.add('hidden');
+            DOM.battle.btnMega?.classList.add('hidden');
+            DOM.battle.btnDynamax?.classList.add('hidden');
+            DOM.battle.btnTera?.classList.add('hidden');
+            DOM.battle.btnUltraBurst?.classList.add('hidden');
+            const turnIndicator = document.getElementById('turnIndicator');
+            if (turnIndicator) turnIndicator.textContent = '対戦終了';
+            if (DOM.battle.msg) DOM.battle.msg.textContent = won
+                ? '相手は降参した！ 勝負に勝った！'
+                : '降参した。勝負に負けた！';
+            onlineSetRoomStatus(won ? '相手が降参しました。対戦に勝ちました。' : '降参しました。対戦に負けました。');
+            return true;
+        }
+
+        async function onlineLeaveRoom(options) {
             if (!ONLINE_SESSION || ONLINE_SESSION.leaving) return;
             const session = ONLINE_SESSION;
             session.leaving = true;
@@ -16511,7 +16584,8 @@
             document.getElementById('onlineRoomPanel')?.classList.add('hidden');
             document.getElementById('onlineConfigDetails')?.classList.remove('hidden');
             onlineSetRoomStatus('ルームから退出しました。');
-            if (!document.getElementById('screenBattle')?.classList.contains('hidden') || !document.getElementById('screenPreview')?.classList.contains('hidden')) returnToBuilder();
+            if (!options?.keepBattleScreen
+                && (!document.getElementById('screenBattle')?.classList.contains('hidden') || !document.getElementById('screenPreview')?.classList.contains('hidden'))) returnToBuilder();
         }
 
         function setupOnlineUI() {
