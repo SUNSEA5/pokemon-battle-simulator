@@ -15818,7 +15818,7 @@
                 // i.e. surrendered: show the victory result screen instead
                 // of silently returning to the builder. After a decided
                 // battle _battleEnded is set and this stays a plain close.
-                const shown = ONLINE_SESSION.localPhase === 'battle' && onlineShowLeaveResult(true);
+                const shown = onlineShowLeaveResult(true); // host localPhase stays 'preview'; the helper guards on an undecided battle being on screen
                 onlineSetRoomStatus(shown ? '相手が降参しました。対戦に勝ちました。' : 'ルームが終了しました。');
                 Promise.resolve(onlineLeaveRoom(shown ? {keepBattleScreen:true} : undefined))
                     .then(() => { if (shown) onlineSetRoomStatus('相手が降参しました。対戦に勝ちました。'); })
@@ -15861,7 +15861,7 @@
                 // victory result screen instead of silently returning to
                 // the builder (observed 2026-12-22, when the host screen
                 // jumped straight back with no result shown).
-                const shown = ONLINE_SESSION.localPhase === 'battle' && onlineShowLeaveResult(true);
+                const shown = onlineShowLeaveResult(true); // host localPhase stays 'preview'; the helper guards on an undecided battle being on screen
                 onlineSetRoomStatus(shown
                     ? '相手が降参しました。対戦に勝ちました。'
                     : '友だちが退出しました。このルームを閉じて新しいルームを作成します。');
