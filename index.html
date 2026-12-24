@@ -19352,8 +19352,12 @@
                 const index = Number(isPlayer ? AppState.battle?.playerActiveIdx : AppState.battle?.enemyActiveIdx);
                 const pokemon = team?.[index];
                 const previous = BattleAudio.lastActive[side];
-                if (previous && previous.index === index && previous.pokemon === pokemon) continue;
-                BattleAudio.lastActive[side] = { index, pokemon };
+                // Compare by identity key, not object reference: the guest
+                // client replaces team objects with snapshot clones, which
+                // made the same Pokemon cry again on every snapshot.
+                const key = pokemon ? `${index}:${pokemon.nameEn || pokemon.name || ''}:${pokemon.variantName || ''}:${pokemon.megaFormName || ''}` : '';
+                if (previous && previous.key === key) continue;
+                BattleAudio.lastActive[side] = { index, pokemon, key };
                 if (pokemon && Number(pokemon.currentHp) > 0) playPokemonCry(pokemon, side);
             }
         }
