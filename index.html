@@ -9147,6 +9147,17 @@
                     await executeSwitch('enemy', nextIdx);
                     // Entry abilities such as Intimidate can trigger Eject Pack.
                     await resolvePendingEjectPackSwitches({reason:'faint-replacement'});
+                    // Hazards can KO the replacement on entry (e.g. Stealth
+                    // Rock on the last Pokemon); resolve that faint too
+                    // instead of returning to the command menu.
+                    if (AppState.enemyTeam[AppState.battle.enemyActiveIdx]?.currentHp <= 0) {
+                        delete AppState.battle._onlineForcedSwitchPending;
+                        delete AppState.battle._onlineForcedSwitchReason;
+                        delete AppState.battle._onlineForcedSwitchCandidates;
+                        delete AppState.battle._onlineForcedSwitchRequestId;
+                        await handleFaint('enemy');
+                        return;
+                    }
                     delete AppState.battle._onlineForcedSwitchPending;
                     delete AppState.battle._onlineForcedSwitchReason;
                     delete AppState.battle._onlineForcedSwitchCandidates;
@@ -9162,6 +9173,10 @@
                     await executeSwitch('enemy', nextIdx);
                     // Entry abilities such as Intimidate can trigger Eject Pack.
                     await resolvePendingEjectPackSwitches({reason:'faint-replacement'});
+                    if (AppState.enemyTeam[AppState.battle.enemyActiveIdx]?.currentHp <= 0) {
+                        await handleFaint('enemy');
+                        return;
+                    }
                     AppState.battle.isAnimating = false;
                     enableControls(true);
                     logMsg("どうする？");
