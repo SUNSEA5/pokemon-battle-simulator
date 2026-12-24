@@ -7909,7 +7909,7 @@
             // megaEvolved on switch-in (it made the Mega button reappear).
             if(domSprite) { domSprite.style.transform = 'scale(1)'; }
             renderBattleUI();
-            logMsg(`ゆけっ！ ${newName}！`);
+            logMsg(isPlayer ? `ゆけっ！ ${newName}！` : `あいては ${newName} を繰り出した！`);
             await sleep(550);
             await applyEntryHazards(side);
             // Entry abilities (including Intimidate) are activated once by the
@@ -15279,6 +15279,8 @@
             session.liveEventLastSeq = 0;
             session.liveEventCount = 0;
             session.liveEventBuffer = new Map();
+            session.liveLastPlayedAt = 0;
+            session.liveLastSentAt = 0;
             const path = onlineRoomPath(`turns/${Number(turn)}/hostAction/liveEvents`);
             const eventRef = firebase.ref(firebase.database, path);
             // Child-added delivers only the newly-created event. Listening with onValue
@@ -15299,19 +15301,25 @@
                     session.liveEventBuffer.delete(nextSeq);
                     session.liveEventLastSeq = nextSeq;
                     session.liveEventCount = Number(session.liveEventCount || 0) + 1;
-                    // Pace playback: events can arrive in bursts (network
-                    // batching), which made the guest screen flash through
-                    // a whole turn. Enforce a minimum interval between
-                    // messages, close to the host's own log pacing. Events
-                    // that already arrive spaced out are not delayed.
+                    // Pace playback at the host's own speed: events carry
+                    // the host timestamp, so replay them with the same
+                    // intervals the host screen showed (clamped). Bursts
+                    // from network batching no longer flash through a
+                    // turn, and HP/state events land at the same point
+                    // relative to messages as on the host.
                     const queuedEvent = nextEvent;
                     session.livePlaybackPromise = (session.livePlaybackPromise || Promise.resolve()).then(async () => {
                         if (ONLINE_SESSION !== session) return;
-                        const minInterval = queuedEvent.stateOnly ? 200 : 650;
-                        const wait = Number(session.liveLastPlayedAt || 0) + minInterval - Date.now();
+                        const sentAt = Number(queuedEvent.sentAt) || 0;
+                        const previousSentAt = Number(session.liveLastSentAt || 0);
+                        let interval = sentAt && previousSentAt ? sentAt - previousSentAt : 0;
+                        if (!queuedEvent.stateOnly) interval = Math.max(interval, 450);
+                        interval = Math.max(0, Math.min(1400, interval));
+                        const wait = Number(session.liveLastPlayedAt || 0) + interval - Date.now();
                         if (wait > 0) await sleep(wait);
                         if (ONLINE_SESSION !== session) return;
                         session.liveLastPlayedAt = Date.now();
+                        if (sentAt) session.liveLastSentAt = sentAt;
                         onlinePlayLiveGuestEvent(queuedEvent);
                     }).catch(error => console.warn('Live event playback failed:', error));
                 }
@@ -15628,7 +15636,7 @@
             }
             for (const entry of visibleEntries) {
                 if (ONLINE_SESSION?.role !== 'guest') return;
-                const message = String(entry?.text || '').trim();
+                const message = onlineFlipLogTextForGuest(String(entry?.text || '').trim());
                 if (!message) continue;
                 if (Number.isInteger(Number(entry.hostEnemyActiveIdx))) battle.playerActiveIdx = Number(entry.hostEnemyActiveIdx);
                 if (Number.isInteger(Number(entry.hostPlayerActiveIdx))) battle.enemyActiveIdx = Number(entry.hostPlayerActiveIdx);
@@ -15765,7 +15773,7 @@
             // Let paced live-event playback finish before reconciling, so
             // the final snapshot does not cut the guest's turn演出 short
             // or re-enable controls mid-playback.
-            if (liveStreamPlayed && ONLINE_SESSION.livePlaybackPromise) {
+            if (ONLINE_SESSION.livePlaybackPromise) {
                 enableControls(false);
                 await ONLINE_SESSION.livePlaybackPromise.catch(() => {});
             }
@@ -15791,7 +15799,7 @@
             ONLINE_SESSION.applyingSnapshot = false;
             renderBattleUI();
             onlineSetGuestGimmickButtonsLocked(!!AppState.battle?.forcedSwitch || !!AppState.battle?.isAnimating);
-            if (DOM.battle.msg) DOM.battle.msg.textContent = state.message || 'どうする？';
+            if (DOM.battle.msg) DOM.battle.msg.textContent = state.message ? onlineFlipLogTextForGuest(state.message) : 'どうする？';
             const battle = AppState.battle;
             if (battle.forcedSwitch) {
                 renderSwitchModal();
