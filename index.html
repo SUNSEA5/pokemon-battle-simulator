@@ -15224,7 +15224,6 @@
         function onlineQueueLiveBattleEvent(message, stateOnly = false, actionSide = null) {
             const session = ONLINE_SESSION;
             if (!session || session.role !== 'host' || !session.code || !Number(session.liveTurn)) return;
-            if (Number(session.actionTransactionDepth) > 0 || session.turnCommitInProgress) return;
             const firebase = ONLINE_FIREBASE;
             if (!firebase) return;
             const seq = Number(session.liveEventSeq || 0) + 1;
@@ -15259,7 +15258,7 @@
 
         function onlineQueueLiveBattleState() {
             const session = ONLINE_SESSION;
-            if (!session || session.role !== 'host' || !Number(session.liveTurn) || Number(session.actionTransactionDepth) > 0 || session.turnCommitInProgress) return;
+            if (!session || session.role !== 'host' || !Number(session.liveTurn)) return;
             const signature = JSON.stringify({
                 player:(AppState.team || []).map(p => Number(p?.currentHp) || 0),
                 enemy:(AppState.enemyTeam || []).map(p => Number(p?.currentHp) || 0),
@@ -15313,7 +15312,6 @@
                         const sentAt = Number(queuedEvent.sentAt) || 0;
                         const previousSentAt = Number(session.liveLastSentAt || 0);
                         let interval = sentAt && previousSentAt ? sentAt - previousSentAt : 0;
-                        if (!queuedEvent.stateOnly) interval = Math.max(interval, 450);
                         interval = Math.max(0, Math.min(1400, interval));
                         const wait = Number(session.liveLastPlayedAt || 0) + interval - Date.now();
                         if (wait > 0) await sleep(wait);
