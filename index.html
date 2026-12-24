@@ -413,7 +413,11 @@
                         <!-- EVs & Stats -->
                         <div>
                             <div class="flex justify-between items-end mb-1">
-                                <label class="block text-gray-700 font-bold text-xs">努力値 (EVs) - 残り: <span id="evRemaining">510</span></label>
+                                <label class="block text-gray-700 font-bold text-xs"><span id="evModeLabel">努力値 (EVs)</span> - 残り: <span id="evRemaining">510</span></label>
+                                <select id="selectEvMode" class="border rounded p-1 text-xs bg-white" aria-label="努力値の仕様">
+                                    <option value="classic">本編仕様（合計510・各252）</option>
+                                    <option value="champions">チャンピオンズ仕様（能力ポイント合計66・各32）</option>
+                                </select>
                             </div>
                             <div class="grid grid-cols-2 md:grid-cols-3 gap-2 bg-gray-50 p-2 rounded border text-xs" id="evInputs">
                                 <!-- Generated via JS -->
@@ -2819,7 +2823,7 @@
                 let wroteAny = false;
                 for (const [stat, value] of Object.entries(evValues)) {
                     const input = document.querySelector(`.ev-input[data-stat="${stat}"]`);
-                    if (input) { input.value = String(value); wroteAny = true; }
+                    if (input) { input.value = String(getEvMode() === 'champions' ? evToSp(value) : value); wroteAny = true; }
                 }
                 applied.evs = wroteAny;
             }
@@ -3087,10 +3091,7 @@
                 preview.innerHTML = '<div class="col-span-3 md:col-span-6 text-xs text-gray-500">ポケモンを選択すると表示されます。</div>';
                 return;
             }
-            const evs = {};
-            document.querySelectorAll('.ev-input').forEach(input => {
-                evs[input.getAttribute('data-stat')] = Math.max(0, Number.parseInt(input.value, 10) || 0);
-            });
+            const evs = readEditorEvs();
             const nature = document.getElementById('selectNature')?.value || config.nature || 'hardy';
             const stats = calculateStats(config.baseStats, evs, nature);
             preview.innerHTML = Object.entries(STAT_NAMES).map(([stat, label]) => `
@@ -3161,6 +3162,13 @@
                     input.addEventListener('input', validateEVs);
                     input.addEventListener('change', validateEVs);
                 });
+                const evModeSelect = document.getElementById('selectEvMode');
+                if (evModeSelect) {
+                    try { if (localStorage.getItem('evInputMode') === 'champions') evModeSelect.value = 'champions'; } catch (_) {}
+                    let previousEvMode = evModeSelect.value;
+                    evModeSelect.onchange = () => { applyEvMode(previousEvMode); previousEvMode = evModeSelect.value; };
+                    applyEvMode(null);
+                }
             }
             if (selNature) selNature.onchange = updateEditorStatPreview;
 
@@ -3220,7 +3228,7 @@
                     gigantamaxMode: document.getElementById('selectGigantamaxForm')?.value || AppState.tempEditPokemon?.gigantamaxMode || 'dynamax',
                     evs: {}
                 };
-                document.querySelectorAll('.ev-input').forEach(inp => preserved.evs[inp.getAttribute('data-stat')] = parseInt(inp.value) || 0);
+                preserved.evs = readEditorEvs();
                 if (isOgerponConfig(AppState.tempEditPokemon) && OGERPON_FORM_MASKS[variant]) {
                     preserved.item = getOgerponMaskForForm(variant);
                 }
@@ -3259,10 +3267,7 @@
                 config.gigantamaxFormName = getGigantamaxVarieties(config.speciesData)[0] || null;
                 config.teraType = document.getElementById('selectTeraType')?.value || config.teraType || config.types?.[0] || 'normal';
                 
-                config.evs = {};
-                document.querySelectorAll('.ev-input').forEach(inp => {
-                    config.evs[inp.getAttribute('data-stat')] = parseInt(inp.value) || 0;
-                });
+                config.evs = readEditorEvs();
 
                 // Record whether this species can still evolve so Eviolite
                 // only benefits not-fully-evolved Pokemon. Failure leaves
@@ -3442,23 +3447,69 @@
             if(DOM.battle.btnRun) DOM.battle.btnRun.onclick = handleSurrenderButtonClick;
         }
 
+        // Effort values can be entered either as classic EVs (510 total,
+        // 252 per stat) or as Pokemon Champions stat points (66 total,
+        // 32 per stat, 1 point = +1 stat at Lv50). Internally everything
+        // stays classic EVs: SP n>0 converts to EV 8n-4 (32 SP = 252 EV,
+        // same Lv50 stat), and EV converts back preserving the stat.
+        function getEvMode() {
+            return document.getElementById('selectEvMode')?.value === 'champions' ? 'champions' : 'classic';
+        }
+        function spToEv(sp) { sp = Math.max(0, Math.min(32, parseInt(sp) || 0)); return sp === 0 ? 0 : 8 * sp - 4; }
+        function evToSp(ev) { ev = Math.max(0, parseInt(ev) || 0); return ev === 0 ? 0 : Math.min(32, Math.floor((ev + 4) / 8)); }
+        function readEditorEvs() {
+            const evs = {};
+            const champions = getEvMode() === 'champions';
+            document.querySelectorAll('.ev-input').forEach(inp => {
+                const val = parseInt(inp.value) || 0;
+                evs[inp.getAttribute('data-stat')] = champions ? spToEv(val) : val;
+            });
+            return evs;
+        }
+        function writeEditorEvs(evs) {
+            const champions = getEvMode() === 'champions';
+            Object.keys(STAT_NAMES).forEach(stat => {
+                const inp = document.querySelector(`.ev-input[data-stat="${stat}"]`);
+                if (inp) inp.value = champions ? evToSp(evs?.[stat] || 0) : (evs?.[stat] || 0);
+            });
+        }
+        function applyEvMode(previousMode) {
+            const mode = getEvMode();
+            try { localStorage.setItem('evInputMode', mode); } catch (_) {}
+            const label = document.getElementById('evModeLabel');
+            if (label) label.textContent = mode === 'champions' ? '能力ポイント (チャンピオンズ)' : '努力値 (EVs)';
+            document.querySelectorAll('.ev-input').forEach(inp => {
+                let val = parseInt(inp.value) || 0;
+                if (previousMode && previousMode !== mode) {
+                    val = mode === 'champions' ? evToSp(val) : spToEv(val);
+                }
+                inp.max = mode === 'champions' ? 32 : 252;
+                inp.step = mode === 'champions' ? 1 : 4;
+                inp.value = val;
+            });
+            validateEVs();
+        }
+
         function validateEVs() {
+            const champions = getEvMode() === 'champions';
+            const perStatCap = champions ? 32 : 252;
+            const totalCap = champions ? 66 : 510;
             let total = 0;
             const inputs = document.querySelectorAll('.ev-input');
             inputs.forEach(inp => {
                 let val = parseInt(inp.value) || 0;
                 if(val < 0) val = 0;
-                if(val > 252) val = 252;
+                if(val > perStatCap) val = perStatCap;
                 inp.value = val;
                 total += val;
             });
-            
+
             if (DOM.builder.evRemaining) {
-                if (total > 510) {
-                    DOM.builder.evRemaining.innerHTML = `<span class="text-red-500 font-bold">オーバー (${total}/510)</span>`;
+                if (total > totalCap) {
+                    DOM.builder.evRemaining.innerHTML = `<span class="text-red-500 font-bold">オーバー (${total}/${totalCap})</span>`;
                     if(DOM.builder.btnSave) { DOM.builder.btnSave.disabled = true; DOM.builder.btnSave.classList.add('opacity-50'); }
                 } else {
-                    DOM.builder.evRemaining.innerHTML = 510 - total;
+                    DOM.builder.evRemaining.innerHTML = totalCap - total;
                     if(DOM.builder.btnSave) { DOM.builder.btnSave.disabled = false; DOM.builder.btnSave.classList.remove('opacity-50'); }
                 }
             }
@@ -3805,10 +3856,7 @@
                 const selNature = document.getElementById('selectNature');
                 if(selNature && existingConfig.nature) selNature.value = existingConfig.nature;
                 if(selAbility && existingConfig.ability) selAbility.value = existingConfig.ability;
-                Object.keys(STAT_NAMES).forEach(stat => {
-                    const inp = document.querySelector(`.ev-input[data-stat="${stat}"]`);
-                    if(inp) inp.value = existingConfig.evs?.[stat] || 0;
-                });
+                writeEditorEvs(existingConfig.evs);
                 for(let i=0; i<4; i++) {
                     const ms = document.getElementById(`move${i+1}`);
                     const existingMove = existingConfig.moves?.[i];
