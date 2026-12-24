@@ -14781,15 +14781,17 @@
             for (const key of ONLINE_STAT_KEYS) {
                 pokemon.baseStats[key] = Math.round(onlineClampNumber(raw.baseStats?.[key], 1, ONLINE_BASE_STAT_CAPS[key], 50));
             }
-            // EVs: per-stat cap 252, total cap 510 (trim the excess).
+            // EVs: per-stat cap 252, total cap 516 (trim the excess).
+            // 516 = Champions 66 stat points converted to EVs (32/32/2 ->
+            // 252/252/12), which is legal there though over the classic 510.
             pokemon.evs = {};
             let evTotal = 0;
             for (const key of ONLINE_STAT_KEYS) {
                 pokemon.evs[key] = Math.round(onlineClampNumber(raw.evs?.[key], 0, 252, 0));
                 evTotal += pokemon.evs[key];
             }
-            if (evTotal > 510) {
-                let excess = evTotal - 510;
+            if (evTotal > 516) {
+                let excess = evTotal - 516;
                 for (const key of [...ONLINE_STAT_KEYS].sort((a, b) => pokemon.evs[b] - pokemon.evs[a])) {
                     const cut = Math.min(excess, pokemon.evs[key]);
                     pokemon.evs[key] -= cut;
