@@ -56,7 +56,7 @@
         .hp-bar-fill {
             height: 100%;
             background-color: #10b981;
-            transition: width 0.3s ease-in-out, background-color 0.3s ease;
+            transition: width 0.6s ease-in-out, background-color 0.3s ease;
         }
         .hp-bar-fill.yellow { background-color: #f59e0b; }
         .hp-bar-fill.red { background-color: #ef4444; }
@@ -15299,7 +15299,21 @@
                     session.liveEventBuffer.delete(nextSeq);
                     session.liveEventLastSeq = nextSeq;
                     session.liveEventCount = Number(session.liveEventCount || 0) + 1;
-                    onlinePlayLiveGuestEvent(nextEvent);
+                    // Pace playback: events can arrive in bursts (network
+                    // batching), which made the guest screen flash through
+                    // a whole turn. Enforce a minimum interval between
+                    // messages, close to the host's own log pacing. Events
+                    // that already arrive spaced out are not delayed.
+                    const queuedEvent = nextEvent;
+                    session.livePlaybackPromise = (session.livePlaybackPromise || Promise.resolve()).then(async () => {
+                        if (ONLINE_SESSION !== session) return;
+                        const minInterval = queuedEvent.stateOnly ? 200 : 650;
+                        const wait = Number(session.liveLastPlayedAt || 0) + minInterval - Date.now();
+                        if (wait > 0) await sleep(wait);
+                        if (ONLINE_SESSION !== session) return;
+                        session.liveLastPlayedAt = Date.now();
+                        onlinePlayLiveGuestEvent(queuedEvent);
+                    }).catch(error => console.warn('Live event playback failed:', error));
                 }
             };
             if (typeof firebase.onChildAdded !== 'function') {
@@ -15655,12 +15669,12 @@
                         target.currentHp = Number(finalTarget.currentHp) || 0;
                         updateHpBar(target, targetSide === 'player' ? DOM.battle.player : DOM.battle.enemy);
                     }
-                    await sleep(360);
+                    await sleep(700);
                     attackerSprite?.classList.remove(attackClass);
                     targetSprite?.classList.remove('anim-damage');
                 } else {
                     // Preserve the timing of status effects, switches and residual messages.
-                    await sleep(190);
+                    await sleep(550);
                 }
             }
         }
@@ -15747,6 +15761,13 @@
                 onlineDiag('guest:replay-start', `entries=${newEntries.length}`);
                 await onlineReplayGuestTurnEntries(newEntries, state.enemyTeam || [], state.team || []);
                 onlineDiag('guest:replay-complete', `version=${state.version}`);
+            }
+            // Let paced live-event playback finish before reconciling, so
+            // the final snapshot does not cut the guest's turn演出 short
+            // or re-enable controls mid-playback.
+            if (liveStreamPlayed && ONLINE_SESSION.livePlaybackPromise) {
+                enableControls(false);
+                await ONLINE_SESSION.livePlaybackPromise.catch(() => {});
             }
             // Always reconcile with the final full host snapshot. Previously, the
             // presence of even one live event skipped replay but also skipped this
