@@ -8410,9 +8410,10 @@
         function doesMoveMakeContactForBattle(move, attacker) {
             if (!move) return false;
             if (normalizeBattleAbilityId(attacker?.ability) === 'long-reach') return false;
-            if (typeof move.contact === 'boolean') return move.contact;
             const moveId = String(move.nameEn || move.id || '').trim().toLowerCase().replace(/[_\s]+/g, '-');
-            return MOVE_CONTACT_FALLBACK_FOR_DAMAGE.has(moveId);
+            if (MOVE_CONTACT_FALLBACK_FOR_DAMAGE.has(moveId)) return true;
+            if (typeof move.contact === 'boolean') return move.contact;
+            return false;
         }
 
         // These moves can only succeed on the first battle turn after the user enters the field.
@@ -10818,9 +10819,10 @@
     function doesMoveMakeContactForBattle(move, attacker) {
         if (!move) return false;
         if (normalizeBattleAbilityId(attacker?.ability) === 'long-reach') return false;
-        if (typeof move.contact === 'boolean') return move.contact;
         const moveId = String(move.nameEn || move.id || '').trim().toLowerCase().replace(/[_\s]+/g, '-');
-        return POISON_TOUCH_CONTACT_MOVE_FALLBACK.has(moveId);
+        if (POISON_TOUCH_CONTACT_MOVE_FALLBACK.has(moveId)) return true;
+        if (typeof move.contact === 'boolean') return move.contact;
+        return false;
     }
 
     // Poison Touch makes one independent 30% roll for every successful
@@ -11099,9 +11101,12 @@
         // Temporary replacement so the inner engine sees converted type/power.
         const originalRef = attacker.moves[moveIdx];
         attacker.moves[moveIdx] = cloned;
-        const originalTypes = attacker.types ? [...attacker.types] : [];
+        let originalTypes = attacker.types ? [...attacker.types] : [];
         if ((attacker.ability==='protean' || attacker.ability==='libero') && !attacker.typeChangedThisSwitch) {
             attacker.types = [cloned.type];
+            // Keep the new type after the move; the finally-restore below
+            // must not revert Protean/Libero.
+            originalTypes = [cloned.type];
             attacker.typeChangedThisSwitch = true;
             logMsg(`${attacker.name} の ${attacker.ability==='protean'?'へんげんじざい':'リベロ'}！ ${getTypeName(cloned.type)}タイプに なった！`);
             await waitBattle(600);
@@ -14746,7 +14751,7 @@
             move.priority = Math.round(onlineClampNumber(move.priority, -7, 5, 0));
             move.accuracy = move.accuracy === null ? null
                 : Math.round(onlineClampNumber(move.accuracy, 1, 100, 100));
-            move.contact = !!move.contact;
+            if (typeof move.contact !== 'boolean') delete move.contact;
             // Champions PP table caps every move at 20 (Protect/Recover 16).
             const basePp = Number(move.basePp);
             move.maxPp = Number.isFinite(basePp) && basePp > 0
